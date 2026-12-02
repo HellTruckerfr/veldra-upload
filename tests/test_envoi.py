@@ -30,7 +30,8 @@ import veldra_upload as core  # noqa: E402
 from test_veldra_upload import TorrentFixtureMixin  # noqa: E402
 
 
-# Format attendu de /api/v1/categories une fois l'API du site mise à jour.
+# Format de /api/v1/categories retenu par le site (attributs dans `attributes`,
+# valeurs dans `options`, `can_upload` par catégorie).
 CATEGORIES_V2 = {
     "items": [
         {
@@ -39,6 +40,7 @@ CATEGORIES_V2 = {
             "name": "Films",
             "parent": None,
             "is_adult": False,
+            "can_upload": True,
             "attributes": [
                 {
                     "id": 10,
@@ -46,7 +48,8 @@ CATEGORIES_V2 = {
                     "name": "Qualité",
                     "multiple": False,
                     "required": True,
-                    "values": [
+                    "field": "attributes[qualite][]",
+                    "options": [
                         {"id": 101, "slug": "1080p", "name": "1080p"},
                         {"id": 102, "slug": "2160p", "name": "2160p"},
                     ],
@@ -57,14 +60,18 @@ CATEGORIES_V2 = {
                     "name": "Langue",
                     "multiple": True,
                     "required": False,
-                    "values": [
+                    "field": "attributes[langue][]",
+                    "options": [
                         {"id": 111, "slug": "vf", "name": "VF"},
                         {"id": 112, "slug": "vostfr", "name": "VOSTFR"},
                     ],
                 },
             ],
         },
-        {"id": 8, "slug": "autres", "name": "Autres", "parent": None, "is_adult": False, "attributes": []},
+        {"id": 8, "slug": "autres", "name": "Autres", "parent": None, "is_adult": False,
+         "can_upload": True, "attributes": []},
+        {"id": 9, "slug": "reservee", "name": "Réservée", "parent": None, "is_adult": False,
+         "can_upload": False, "attributes": []},
     ]
 }
 
@@ -209,9 +216,48 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertIn("doublons                  : 1", output)
         self.assertEqual(self.report()[0]["status"], "duplicate")
 
+    def test_own_duplicate_counts_as_success(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([(409, {"error": "torrent_en_double", "info_hash": "x",
+                                    "existing": {"id": 5, "title": "t", "status": "active", "is_own": True}})])
+        code, output, _ = self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(code, 0)
+        self.assertIn("mises en ligne immédiates : 1", output)
+        self.assertIn("doublons                  : 0", output)
+        self.assertEqual(self.report()[0]["status"], "active")
+        self.assertEqual(list(self.state()["uploads"].values())[0]["id"], 5)
+
+    def test_other_account_duplicate_is_a_duplicate(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([(409, {"error": "torrent_en_double",
+                                    "existing": {"id": 5, "status": "active", "is_own": False}})])
+        code, output, _ = self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertIn("doublons                  : 1", output)
+
+    def test_publication_rate_limit_waits_retry_after(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        waits: list = []
+        server = FakeServer([
+            (429, {"error": "trop_de_publications", "limit_per_minute": 10, "retry_after": 42}),
+            (201, {"id": 3, "status": "active", "warnings": []}),
+        ])
+        with patch.object(core.time, "sleep", lambda s: waits.append(s)):
+            code, output, _ = self.run_cli(server, *self.args("--envoyer", "--oui", "--delay", "0"))
+        self.assertEqual(code, 0, output)
+        self.assertIn(42, waits)
+        # Une limite de débit suivie d'un doublon n'est pas une erreur serveur.
+        self.assertEqual(self.report()[0]["status"], "active")
+
+    def test_category_without_upload_right_is_skipped(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([])
+        code, output, _ = self.run_cli(server, *self.args("--category", "reservee", "--envoyer", "--oui"))
+        self.assertEqual(server.post_calls, 0)
+        self.assertIn("publication interdite dans la catégorie", output)
+
     def test_scope_error_is_explained(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())
-        server = FakeServer([(403, {"error": "portee_insuffisante"})])
+        server = FakeServer([(403, {"error": "portee_insuffisante", "scope": "upload", "message": "Portée upload requise."})])
         code, output, _ = self.run_cli(server, *self.args("--envoyer", "--oui"))
         self.assertEqual(code, 1)
         self.assertIn("portée « upload »", output)
@@ -390,3 +436,37 @@ class RealHttpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SidecarSafetyTests(TorrentFixtureMixin, unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "symlink"), "liens symboliques indisponibles")
+    def test_symlinked_sidecars_are_ignored(self) -> None:
+        path = self.write_torrent("Film.torrent", self.valid_info())
+        secret = self.folder / "secret.txt"
+        secret.write_text("contenu privé qui ne doit jamais partir", encoding="utf-8")
+        try:
+            os.symlink(secret, self.folder / "Film.nfo")
+            os.symlink(secret, self.folder / "Film.jpg")
+            os.symlink(secret, self.folder / "Film.txt")
+        except OSError:
+            self.skipTest("création de lien symbolique refusée")
+        core._DIR_LISTING_CACHE.clear()
+        meta = core.read_torrent(path)
+        self.assertIsNone(core.find_nfo(meta))
+        self.assertEqual(core.find_screenshots(core.Config(), meta), [])
+        description = core.build_description(core.Config(), None, "Film", meta)
+        self.assertNotIn("contenu privé", description)
+
+
+class CsvSafetyTests(unittest.TestCase):
+    def test_formulas_are_neutralised_and_restored_on_import(self) -> None:
+        self.assertEqual(core.csv_safe("=HYPERLINK(1)"), "'=HYPERLINK(1)")
+        self.assertEqual(core.csv_safe("Film normal"), "Film normal")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lot.csv"
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["file", "title"])
+                writer.writerow(core.csv_safe_row(["a.torrent", "=Titre"]))
+            overrides = core.load_csv_overrides(path)
+        self.assertEqual(overrides["a.torrent"]["title"], "=Titre")

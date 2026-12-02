@@ -2,7 +2,7 @@
   "base_url": "https://veldra.cc",
   "token": "",
   "default_category": "autres",
-  "delay_seconds": 1.5,
+  "delay_seconds": 6.5,
   "timeout_seconds": 90,
   "max_retries": 3,
   "recursive": true,

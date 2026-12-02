@@ -582,7 +582,7 @@ class UploadPreviewApp:
                     status = "erreur"
                 else:
                     status = "valide"
-                writer.writerow(
+                writer.writerow(core.csv_safe_row(
                     [
                         relative.as_posix(),
                         status,
@@ -595,7 +595,7 @@ class UploadPreviewApp:
                         meta.info_hash if meta else "",
                         item.error or "",
                     ]
-                )
+                ))
 
         self.log_line(f"CSV exporté : {chosen}")
         self.status_var.set(f"CSV exporté : {chosen}")

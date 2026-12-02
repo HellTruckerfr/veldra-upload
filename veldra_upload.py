@@ -54,6 +54,7 @@ import mimetypes
 import os
 import re
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -71,7 +72,7 @@ from urllib.parse import urlparse
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -167,7 +168,9 @@ class Config:
     base_url: str = "https://veldra.cc"
     token: str = ""
     default_category: Optional[str] = "autres"
-    delay_seconds: float = 1.5
+    # Le site accepte 10 publications par minute et par jeton : 6,5 s de pause
+    # gardent une marge.
+    delay_seconds: float = 6.5
     timeout_seconds: float = 90.0
     max_retries: int = 3
     recursive: bool = True
@@ -646,6 +649,7 @@ ERROR_MESSAGES = {
     "publication_interdite": "le compte n'a pas le droit de publier (permission torrent.upload)",
     "envoi_api_desactive": "l'envoi par l'API n'est pas activé sur ce site (API_TORRENT_SUBMISSION)",
     "trop_de_requetes": "trop de requêtes : le client ralentit",
+    "trop_de_publications": "limite de publications par minute atteinte : augmentez delay_seconds",
     "torrent_en_double": "ce torrent existe déjà sur le site",
     "champs_invalides": "champs refusés par le site",
     "envoi_invalide": "envoi refusé par le site",
@@ -831,11 +835,11 @@ def upload_torrent(
         ("torrent", meta.path.name, meta.path.read_bytes(), "application/x-bittorrent"),
     ]
 
-    if nfo_path is not None and nfo_path.exists():
+    if nfo_path is not None and is_safe_sidecar(nfo_path, MAX_NFO_BYTES):
         files.append(("nfo", nfo_path.name, nfo_path.read_bytes(), "text/plain"))
 
     for screenshot in screenshot_paths:
-        if not screenshot.exists():
+        if not is_safe_sidecar(screenshot, MAX_SCREENSHOT_BYTES):
             continue
         guessed = mimetypes.guess_type(screenshot.name)[0] or "application/octet-stream"
         files.append(("screenshots[]", screenshot.name, screenshot.read_bytes(), guessed))
@@ -877,10 +881,16 @@ def upload_torrent(
         if not isinstance(data, dict):
             data = {"raw": data}
 
-        if status in RETRYABLE_STATUS and attempt <= config.max_retries:
+        # Une limite de débit n'est pas une panne : on attend davantage de fois.
+        allowed = config.max_retries + (5 if status == 429 else 0)
+        if status in RETRYABLE_STATUS and attempt <= allowed:
             if status != 429:
                 uncertain = True
-            retry_after = 60 if status == 429 else min(30, 2 ** attempt)
+            if status == 429:
+                retry_after = _int_or_none(data.get("retry_after")) or 60
+                retry_after = max(1, min(retry_after, 300))
+            else:
+                retry_after = min(30, 2 ** attempt)
             print(f"      ↳ HTTP {status}, nouvelle tentative dans {retry_after}s…")
             time.sleep(retry_after)
             continue
@@ -903,6 +913,13 @@ def _slug(text: str) -> str:
     return text.strip("-")
 
 
+def _csv_unescape(value: str) -> str:
+    """Retire l'apostrophe ajoutée par `csv_safe` à l'export."""
+    if len(value) > 1 and value[0] == "'" and value[1] in "=+-@\t\r":
+        return value[1:]
+    return value
+
+
 def load_csv_overrides(path: Optional[Path]) -> dict[str, dict[str, str]]:
     """Charge un CSV facultatif : surcharge titre/catégorie/description par fichier."""
     if path is None:
@@ -918,7 +935,7 @@ def load_csv_overrides(path: Optional[Path]) -> dict[str, dict[str, str]]:
         for row in reader:
             if not isinstance(row, dict):
                 continue
-            cleaned = {str(k).strip(): (v or "").strip() for k, v in row.items() if k}
+            cleaned = {str(k).strip(): _csv_unescape((v or "").strip()) for k, v in row.items() if k}
             filename = cleaned.get("file") or cleaned.get("path") or cleaned.get("fichier") or ""
             if not filename:
                 continue
@@ -975,6 +992,8 @@ class Category:
     slug: str
     name: str
     parent: Optional[int] = None
+    # Faux quand le site indique que ce jeton ne peut pas publier ici.
+    can_upload: bool = True
     groups: list[AttributeGroup] = field(default_factory=list)
 
     @property
@@ -1040,6 +1059,7 @@ def _parse_category(raw: Any) -> Optional[Category]:
         slug=_slug(str(raw.get("slug") or "")),
         name=str(raw.get("name") or raw.get("slug") or category_id),
         parent=_int_or_none(raw.get("parent")),
+        can_upload=raw.get("can_upload") is not False,
     )
 
     seen: dict[str, AttributeGroup] = {}
@@ -1294,7 +1314,7 @@ def build_description(
 
     if not text:
         sidecar = meta.path.with_suffix(".txt")
-        if sidecar.exists():
+        if is_safe_sidecar(sidecar, MAX_TEXT_SIDECAR_BYTES):
             candidate = sidecar.read_text(encoding="utf-8", errors="replace").strip()
             if len(candidate) >= DESCRIPTION_MIN_LENGTH:
                 text = candidate
@@ -1325,6 +1345,25 @@ def build_description(
     return text
 
 
+# Fichiers joints : bornes de taille, et jamais de lien symbolique. Un dossier
+# téléchargé pourrait contenir `Film.nfo` pointant vers un fichier privé de la
+# machine, qui serait alors publié sur le site.
+MAX_TEXT_SIDECAR_BYTES = 256 * 1024
+MAX_NFO_BYTES = 1024 * 1024
+MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+
+
+def is_safe_sidecar(path: Path, max_bytes: int) -> bool:
+    """Vrai pour un fichier ordinaire (pas un lien), de taille raisonnable."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    return info.st_size <= max_bytes
+
+
 # Un dossier peut contenir des milliers de .torrent : relire le répertoire
 # pour chaque fichier serait coûteux. On le met en cache pour la durée du lot.
 _DIR_LISTING_CACHE: dict[Path, tuple[Path, ...]] = {}
@@ -1350,7 +1389,7 @@ def find_screenshots(config: Config, meta: TorrentMeta) -> list[Path]:
             continue
         if candidate.suffix.lower() not in config.screenshot_extensions:
             continue
-        if pattern.fullmatch(candidate.stem):
+        if pattern.fullmatch(candidate.stem) and is_safe_sidecar(candidate, MAX_SCREENSHOT_BYTES):
             candidates.append(candidate)
 
     def order(path: Path) -> tuple[int, str]:
@@ -1363,7 +1402,7 @@ def find_screenshots(config: Config, meta: TorrentMeta) -> list[Path]:
 
 def find_nfo(meta: TorrentMeta) -> Optional[Path]:
     candidate = meta.path.with_suffix(".nfo")
-    return candidate if candidate.exists() else None
+    return candidate if is_safe_sidecar(candidate, MAX_NFO_BYTES) else None
 
 
 @dataclass
@@ -1458,6 +1497,11 @@ def build_preview(
 
     item.category_slug = catalog.slug_for(item.category_id)
 
+    category = catalog.categories.get(item.category_id)
+    if category is not None and not category.can_upload:
+        item.error = f"publication interdite dans la catégorie « {category.name} » pour ce compte"
+        return item
+
     try:
         item.attribute_ids, item.attribute_labels = resolve_attributes(
             config, override, item.title, item.category_id, catalog
@@ -1532,6 +1576,25 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 # Rapport CSV, écrit au fil de l'eau
 # ---------------------------------------------------------------------------
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value: Any) -> str:
+    """Neutralise une cellule qui serait lue comme une formule par un tableur.
+
+    Les titres et noms de fichiers viennent des .torrent : un nom commençant
+    par « = » ne doit pas devenir une formule à l'ouverture du rapport.
+    """
+    text = "" if value is None else str(value)
+    if text.startswith(_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
+def csv_safe_row(values: Iterable[Any]) -> list[str]:
+    return [csv_safe(value) for value in values]
+
+
 REPORT_FIELDS = ["file", "info_hash", "title", "category", "status", "http_status", "id", "message"]
 
 
@@ -1553,7 +1616,7 @@ class Report:
             self._handle = self.path.open("w", encoding="utf-8", newline="")
             self._writer = csv.DictWriter(self._handle, fieldnames=REPORT_FIELDS)
             self._writer.writeheader()
-        self._writer.writerow({key: str(row.get(key, "") or "") for key in REPORT_FIELDS})
+        self._writer.writerow({key: csv_safe(row.get(key, "") or "") for key in REPORT_FIELDS})
         assert self._handle is not None
         self._handle.flush()
         self.rows += 1
@@ -1594,7 +1657,8 @@ def print_catalog(catalog: Catalog) -> None:
     print(f"{'slug':<24} {'id':>5}  nom")
     print("-" * 60)
     for category in catalog.categories.values():
-        print(f"{category.slug:<24} {category.id:>5}  {category.name}")
+        locked = "  (publication interdite pour ce compte)" if not category.can_upload else ""
+        print(f"{category.slug:<24} {category.id:>5}  {category.name}{locked}")
         for group in category.groups:
             flag = "obligatoire" if group.required else "facultatif"
             choice = "plusieurs choix" if group.multiple else "un seul choix"
@@ -1983,6 +2047,17 @@ def _process_item(
         print(f"      ✓ {label}{suffix}")
         report_status = state_status
         message = ", ".join(map(str, warnings))
+    elif status == 409 and _existing_is_own(response):
+        # Le site reconnaît un envoi précédent du même compte : réussi.
+        existing = response.get("existing") or {}
+        torrent_id = existing.get("id", "")
+        state_status = str(existing.get("status") or "active")
+        remember(state_status, torrent_id)
+        counters["pending" if state_status == "pending" else "sent"] += 1
+        print(f"      ✓ déjà publié par ce compte (id {torrent_id}, {state_status})")
+        report_status = state_status
+        message = "déjà publié par ce compte"
+        response = {"id": torrent_id}
     elif status == 409 and uncertain:
         # Une tentative précédente a reçu une erreur serveur ou n'a pas eu de
         # réponse : le serveur l'a très probablement enregistrée, et c'est notre
@@ -2014,6 +2089,11 @@ def _process_item(
                id=response.get("id", ""), message=message[:300])
 
     _pause(config)
+
+
+def _existing_is_own(response: dict[str, Any]) -> bool:
+    existing = response.get("existing")
+    return isinstance(existing, dict) and existing.get("is_own") is True
 
 
 def _pause(config: Config) -> None:

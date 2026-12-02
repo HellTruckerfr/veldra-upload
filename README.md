@@ -125,7 +125,7 @@ Principales clés de `config.json` :
 | `attribute_rules` | règles « expression régulière sur le titre → attribut » |
 | `description_template` | gabarit de description (`{title}`, `{size}`, `{files}`, `{filename}`) |
 | `visibility` | `all`, `private` ou `public` |
-| `delay_seconds` | pause entre deux envois (1,5 s par défaut) |
+| `delay_seconds` | pause entre deux envois (6,5 s par défaut) |
 | `timeout_seconds` | délai d'attente d'une réponse (90 s par défaut) |
 | `max_retries` | nouvelles tentatives sur erreur serveur ou délai dépassé |
 | `max_screenshots` | nombre maximal de captures jointes |
@@ -234,7 +234,8 @@ fichier incomplet est ignoré et signalé, jamais publié à moitié.
 4. `default_category`.
 
 Les identifiants viennent de `/api/v1/categories`. Si aucune catégorie n'est
-trouvée, le fichier est ignoré plutôt que publié au hasard.
+trouvée, ou si le site indique que le compte ne peut pas publier dans cette
+catégorie (`can_upload`), le fichier est ignoré plutôt que publié au hasard.
 
 ### Attributs
 
@@ -310,9 +311,12 @@ dans la fenêtre, statut `invalid` dans le rapport) et n'est jamais envoyé.
   (ou n'a pas de réponse) et que la suivante reçoit `torrent_en_double`, le
   premier envoi a très probablement été enregistré. Le fichier est compté
   `probablement publié`, pas comme un doublon préexistant.
-- **Limite de débit** : le site accepte 120 requêtes par minute et par jeton ;
-  la pause par défaut (1,5 s) reste bien en dessous. Un `429` est attendu puis
-  retenté.
+- **Limite de débit** : le site accepte 10 publications par minute et par
+  jeton (chaque tentative compte, doublons compris) et 120 requêtes par minute.
+  La pause par défaut (6,5 s) reste en dessous. Un `429` est attendu le temps
+  indiqué par le site, puis retenté.
+- **Envoi déjà fait par ce compte** : si le site répond que le torrent existe
+  déjà et qu'il appartient au compte du jeton, l'envoi est compté comme réussi.
 - **Erreurs lisibles** : jeton invalide, portée « upload » absente, droit de
   publication manquant, API désactivée, champs refusés… sont expliqués en
   clair.
@@ -332,7 +336,7 @@ fichiers déjà traités.
 | `pending` | envoyé, en attente de validation par l'équipe |
 | `probable` | doublon reçu après une erreur serveur : probablement publié par cet envoi |
 | `uncertain` | pas de réponse exploitable : vérifiez sur le site |
-| `duplicate` | ce torrent existait déjà sur le site |
+| `duplicate` | ce torrent existait déjà sur le site (publié par un autre compte) |
 | `dry-run` | simulation : aurait été envoyé |
 | `filtered` | exclu par le filtre privé/public |
 | `invalid` | format torrent invalide |
@@ -376,8 +380,8 @@ Lanceurs de la fenêtre : `lancer-windows.bat`, `lancer-linux.sh`,
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.1.0
-   git push origin v1.1.0
+   git tag v1.2.0
+   git push origin v1.2.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux
