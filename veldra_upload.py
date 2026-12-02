@@ -69,6 +69,7 @@ from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
 import veldra_seed as seed
+import veldra_tmdb as tmdb
 
 # ---------------------------------------------------------------------------
 # Constantes
@@ -212,6 +213,11 @@ class Config:
     qbittorrent_password: str = ""
     # Après l'envoi, demande au site combien de seeders voit le tracker.
     seeders_check_after_upload: bool = True
+    # Fiches TMDB : off, own (clé personnelle) ou site (le site interroge TMDB).
+    tmdb_mode: str = "off"
+    tmdb_key: str = ""
+    tmdb_language: str = "fr-FR"
+    tmdb_categories: tuple[str, ...] = tmdb.DEFAULT_TMDB_CATEGORIES
 
 
 def validate_base_url(url: str) -> str:
@@ -287,6 +293,12 @@ def load_config(path: Path) -> Config:
     config.token = os.environ.get("VELDRA_API_TOKEN", config.token)
     if os.environ.get("VELDRA_DEFAULT_CATEGORY"):
         config.default_category = os.environ["VELDRA_DEFAULT_CATEGORY"]
+    if os.environ.get("VELDRA_TMDB_KEY"):
+        config.tmdb_key = os.environ["VELDRA_TMDB_KEY"]
+    if str(config.tmdb_mode) not in tmdb.TMDB_MODES:
+        raise SystemExit(f"Configuration : tmdb_mode inconnu ({config.tmdb_mode!r}) : off, own ou site.")
+    if isinstance(config.tmdb_categories, list):
+        config.tmdb_categories = tuple(str(c).lower() for c in config.tmdb_categories)
     if os.environ.get("VELDRA_QBT_PASSWORD"):
         config.qbittorrent_password = os.environ["VELDRA_QBT_PASSWORD"]
     if os.environ.get("VELDRA_VISIBILITY"):
@@ -1457,6 +1469,7 @@ class PreviewItem:
     attribute_labels: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
     seed_note: str = ""
+    tmdb_note: str = ""
     error: Optional[str] = None
     invalid_format: bool = False
 
@@ -1669,6 +1682,72 @@ class Report:
 # ---------------------------------------------------------------------------
 
 
+def tmdb_client(config: Config, base_dir: Optional[Path] = None) -> Optional[tmdb.TmdbClient]:
+    """Client TMDB pour le mode « ma clé », sinon None."""
+    if config.tmdb_mode != "own":
+        return None
+    key = config.tmdb_key or tmdb.load_key(base_dir or app_dir())
+    return tmdb.TmdbClient(key, config.tmdb_language)
+
+
+def app_dir() -> Path:
+    """Dossier du programme (à côté de l'exécutable une fois compilé)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def apply_tmdb(
+    item: PreviewItem,
+    config: Config,
+    client: Optional[tmdb.TmdbClient],
+    overrides: Optional[dict[str, dict[str, str]]] = None,
+    relative: Optional[Path] = None,
+) -> None:
+    """Complète un fichier prêt avec sa fiche TMDB (mode « ma clé »).
+
+    Les identifiants déjà fournis par le CSV sont conservés. La description
+    n'est remplacée que si elle vient du gabarit automatique : une description
+    écrite par l'utilisateur (CSV ou .txt) reste prioritaire.
+    """
+    if client is None or item.meta is None or item.error:
+        return
+    if not tmdb.category_wants_tmdb(item.category_slug, config.tmdb_categories):
+        return
+    override = find_override(relative, overrides) if (overrides and relative) else None
+    if override and override.get("tmdb_id"):
+        item.tmdb_note = "fiche TMDB fournie par le CSV"
+        return
+
+    parsed = tmdb.parse_release_name(item.meta.name)
+    try:
+        match = client.search(parsed)
+    except tmdb.TmdbError as exc:
+        item.tmdb_note = f"TMDB : {exc}"
+        return
+    if match is None:
+        item.tmdb_note = f"TMDB : aucune fiche pour « {parsed.query} »"
+        return
+
+    item.extra["tmdb_id"] = match.tmdb_id
+    if match.imdb_id and not item.extra.get("imdb_id"):
+        item.extra["imdb_id"] = match.imdb_id
+    if match.tvdb_id and not item.extra.get("tvdb_id"):
+        item.extra["tvdb_id"] = match.tvdb_id
+
+    template = config.description_template.format(
+        title=item.title, size=human_size(item.meta.size),
+        files=item.meta.file_count, filename=item.meta.path.name,
+    ).strip()
+    if item.description == template:
+        item.description = match.description(item.meta.name, human_size(item.meta.size), item.meta.file_count)[
+            :DESCRIPTION_MAX_LENGTH
+        ]
+    item.extra["_tmdb_poster_url"] = match.poster_url
+    label = f"{match.title} ({match.year})" if match.year else match.title
+    item.tmdb_note = f"TMDB : {label} — {'série' if match.kind == 'tv' else 'film'} #{match.tmdb_id}"
+
+
 def seed_settings(config: Config) -> seed.SeedSettings:
     """Réglages de vérification du seed tirés de la configuration."""
     client = None
@@ -1828,6 +1907,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Vérification des données : off, fichiers (tailles), rapide (échantillon), complet.",
     )
     parser.add_argument("--qbittorrent", help="Adresse de l'interface Web de qBittorrent (facultatif).")
+    parser.add_argument(
+        "--tmdb", dest="tmdb_mode", choices=tmdb.TMDB_MODES,
+        help="Fiches TMDB : off, own (votre clé, VELDRA_TMDB_KEY) ou site (le site interroge TMDB, plus lent).",
+    )
     parser.add_argument("--no-recursive", action="store_true", help="Ne pas descendre dans les sous-dossiers.")
     parser.add_argument("--list-categories", action="store_true", help="Liste les catégories et attributs du site.")
     parser.add_argument("--offline", action="store_true", help="Aucun appel réseau : catégories locales.")
@@ -1898,6 +1981,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         config.seed_check = args.seed_check
     if args.qbittorrent:
         config.qbittorrent_url = args.qbittorrent
+    if args.tmdb_mode:
+        config.tmdb_mode = args.tmdb_mode
+    try:
+        tmdb_lookup = None if args.offline else tmdb_client(config)
+    except tmdb.TmdbError as exc:
+        print(f"TMDB : {exc} (VELDRA_TMDB_KEY, tmdb_key ou fichier tmdb.key)", file=sys.stderr)
+        return 2
     try:
         seeding = seed_settings(config)
     except seed.SeedError as exc:
@@ -1961,7 +2051,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.dir and torrent_path.is_relative_to(args.dir)
             else torrent_path
         )
-        items.append(build_preview(config, torrent_path, relative, overrides, args.category, catalog))
+        item = build_preview(config, torrent_path, relative, overrides, args.category, catalog)
+        if (
+            tmdb_lookup is not None
+            and item.meta is not None
+            and matches_visibility(item.meta, args.visibility)
+            and (args.force or item.meta.info_hash not in uploads)
+        ):
+            apply_tmdb(item, config, tmdb_lookup, overrides, relative)
+        items.append(item)
+
+    if config.tmdb_mode == "site" and not dry_run:
+        print("Fiches TMDB : le site interroge TMDB pour chaque torrent, l'envoi sera plus long.")
 
     if seeding.enabled:
         print("Vérification du seed (données locales"
@@ -2112,6 +2213,8 @@ def _process_item(
     print(f"      type       : {meta.kind}")
     if item.seed_note:
         print(f"      seed       : {item.seed_note}")
+    if item.tmdb_note:
+        print(f"      tmdb       : {item.tmdb_note}")
     if item.attribute_labels:
         print(f"      attributs  : {', '.join(item.attribute_labels)}")
     if item.nfo:

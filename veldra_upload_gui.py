@@ -210,6 +210,27 @@ class UploadPreviewApp:
             values=list(self.seed_labels),
         ).pack(side="left")
 
+        # Fiches TMDB : aucune, clé personnelle, ou recherche faite par le site.
+        tmdb_row = ttk.Frame(outer)
+        tmdb_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(tmdb_row, text="TMDB :", width=10).pack(side="left")
+        self.tmdb_mode_var = tk.StringVar(value=core.tmdb.MODE_LABELS.get(self.config.tmdb_mode, "Pas de fiche TMDB"))
+        self.tmdb_box = ttk.Combobox(
+            tmdb_row, textvariable=self.tmdb_mode_var, state="readonly", width=24,
+            values=list(core.tmdb.MODE_LABELS.values()),
+        )
+        self.tmdb_box.pack(side="left", padx=(0, 12))
+        self.tmdb_box.bind("<<ComboboxSelected>>", self._on_tmdb_mode)
+        ttk.Label(tmdb_row, text="Ma clé TMDB :").pack(side="left")
+        self.tmdb_key_var = tk.StringVar(value=self.config.tmdb_key or core.tmdb.load_key(self._base_dir()))
+        ttk.Entry(tmdb_row, textvariable=self.tmdb_key_var, show="•", width=30).pack(side="left", padx=(6, 8))
+        self.tmdb_remember_var = tk.BooleanVar(value=core.tmdb.key_file(self._base_dir()).exists())
+        ttk.Checkbutton(tmdb_row, text="Mémoriser sur cet ordinateur", variable=self.tmdb_remember_var).pack(
+            side="left"
+        )
+        self.tmdb_hint_var = tk.StringVar(value="")
+        ttk.Label(tmdb_row, textvariable=self.tmdb_hint_var).pack(side="left", padx=(10, 0))
+
         # CSV facultatif : titres, catégories, descriptions, attributs.
         csv_row = ttk.Frame(outer)
         csv_row.pack(fill="x", pady=(0, 8))
@@ -399,6 +420,44 @@ class UploadPreviewApp:
         )
         if chosen:
             self.folder_var.set(chosen)
+
+    def _tmdb_mode(self) -> str:
+        label = self.tmdb_mode_var.get()
+        return next((mode for mode, text in core.tmdb.MODE_LABELS.items() if text == label), "off")
+
+    def _on_tmdb_mode(self, _event: object = None) -> None:
+        mode = self._tmdb_mode()
+        if mode == "own":
+            self.tmdb_hint_var.set("Clé gratuite : themoviedb.org → Paramètres → API.")
+        elif mode == "site":
+            self.tmdb_hint_var.set("Plus lent : une recherche par torrent.")
+            messagebox.showinfo(
+                "Le site interroge TMDB",
+                "Le site va chercher la fiche TMDB de chaque torrent avec sa propre clé\n"
+                "(vous ne la voyez jamais) et remplir l'affiche, la description, etc.\n\n"
+                "L'envoi sera plus long : chaque torrent est interrogé un par un.",
+            )
+        else:
+            self.tmdb_hint_var.set("")
+
+    def _tmdb_client_for_scan(self) -> "tuple[bool, Optional[core.tmdb.TmdbClient]]":
+        """Prépare le client TMDB du mode « ma clé ». (False, None) si annulé."""
+        mode = self._tmdb_mode()
+        self.config.tmdb_mode = mode
+        if mode != "own":
+            return True, None
+        key = self.tmdb_key_var.get().strip()
+        if not key:
+            messagebox.showerror("Clé TMDB manquante", "Collez votre clé TMDB, ou choisissez un autre mode.")
+            return False, None
+        try:
+            if self.tmdb_remember_var.get():
+                core.tmdb.save_key(self._base_dir(), key)
+            else:
+                core.tmdb.forget_key(self._base_dir())
+        except OSError as exc:
+            self.log_line(f"Clé TMDB non mémorisée : {exc.__class__.__name__}")
+        return True, core.tmdb.TmdbClient(key, self.config.tmdb_language)
 
     def choose_data_dir(self) -> None:
         chosen = filedialog.askdirectory(
@@ -766,10 +825,15 @@ class UploadPreviewApp:
             self._refresh_buttons()
             return
         self.seeding = seeding
+        ok, tmdb_client = self._tmdb_client_for_scan()
+        if not ok:
+            self.scanning = False
+            self._refresh_buttons()
+            return
 
         worker = threading.Thread(
             target=self._scan_worker,
-            args=(folder, recursive, limit, forced, visibility, overrides, seeding),
+            args=(folder, recursive, limit, forced, visibility, overrides, seeding, tmdb_client),
             daemon=True,
         )
         worker.start()
@@ -783,6 +847,7 @@ class UploadPreviewApp:
         visibility: str,
         overrides: dict,
         seeding: "core.seed.SeedSettings",
+        tmdb_client: "Optional[core.tmdb.TmdbClient]" = None,
     ) -> None:
         try:
             files = core.discover_torrents(folder, recursive)
@@ -813,6 +878,7 @@ class UploadPreviewApp:
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
                 else:
+                    core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
                     core.apply_seed_check(item, seeding)
                     self.queue.put(("row", item))
 
@@ -1000,6 +1066,8 @@ class UploadPreviewApp:
                 if item.screenshots
                 else "captures : aucune"
             )
+            if item.tmdb_note:
+                extras.append(item.tmdb_note)
             if item.seed_note:
                 extras.append(f"seed : {item.seed_note}")
             if item.attribute_labels:
