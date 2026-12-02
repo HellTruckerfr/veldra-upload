@@ -79,17 +79,38 @@ CATEGORIES_V2 = {
 CATEGORIES_V1 = {"items": [{"slug": "films", "name": "Films", "parent": None, "is_adult": False}]}
 
 
+MEMBER = {
+    "username": "testeur",
+    "role": {"name": "member", "label": "Membre"},
+    "upload": {"allowed": True, "reason": None, "message": None, "available_at": None, "wait_seconds": None},
+    "token_scopes": ["upload"],
+}
+NEWCOMER = {
+    "username": "nouveau",
+    "role": {"name": "newcomer", "label": "Nouveau membre"},
+    "upload": {
+        "allowed": False, "reason": "nouveau_membre",
+        "message": "Votre compte est encore « Nouveau membre » : vous pourrez publier dans 1 j 23 h.",
+        "available_at": "2026-12-04T20:15:00+01:00", "wait_seconds": 171000,
+    },
+    "token_scopes": ["upload"],
+}
+
+
 class FakeServer:
     """Remplace `_request` : catégories en GET, réponses programmées en POST."""
 
     def __init__(self, posts: list, categories: dict = CATEGORIES_V2) -> None:
         self.posts = list(posts)
         self.categories = categories
+        self.account = MEMBER
         self.post_calls = 0
 
     def __call__(self, method, url, token, timeout, *, body=None, content_type=None):
         if method == "GET" and url.endswith("/api/v1/categories"):
             return 200, json.dumps(self.categories).encode()
+        if method == "GET" and url.endswith("/api/v1/moi"):
+            return 200, json.dumps(self.account).encode()
         if method == "GET" and "/api/v1/torrents/" in url:
             self.seeder_checks = getattr(self, "seeder_checks", 0) + 1
             return 200, json.dumps({"id": int(url.rsplit("/", 1)[1]), "seeders": 1}).encode()
@@ -258,6 +279,48 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         code, output, _ = self.run_cli(server, *self.args("--category", "reservee", "--envoyer", "--oui"))
         self.assertEqual(server.post_calls, 0)
         self.assertIn("publication interdite dans la catégorie", output)
+
+    def test_newcomer_is_blocked_before_sending(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([])
+        server.account = NEWCOMER
+        code, _, err = self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(code, 4)
+        self.assertEqual(server.post_calls, 0)
+        self.assertIn("vous êtes nouveau", err)
+        self.assertIn("attendre encore 48 heures", err)
+
+    def test_newcomer_only_warned_in_simulation(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([])
+        server.account = NEWCOMER
+        code, output, _ = self.run_cli(server, *self.args())
+        self.assertEqual(code, 0)
+        self.assertIn("vous êtes nouveau", output)
+
+    def test_token_without_upload_scope_is_blocked(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([])
+        server.account = {**MEMBER, "token_scopes": ["read"]}
+        code, _, err = self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(code, 4)
+        self.assertIn("portée « upload »", err)
+
+    def test_newcomer_refusal_stops_the_batch(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info(name=b"A"))
+        self.write_torrent("b.torrent", self.valid_info(name=b"B"))
+        server = FakeServer([(403, {"error": "nouveau_membre", "reason": "nouveau_membre",
+                                    "message": "Pas encore.", "wait_seconds": 3600})])
+        server.account = {"username": "x"}  # ancien site : pas d'information de grade
+        code, _, err = self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(server.post_calls, 1)
+        self.assertIn("Lot arrêté", err)
+        self.assertIn("attendre encore 1 heure", err)
+
+    def test_format_wait(self) -> None:
+        self.assertEqual(core.format_wait(171000), "48 heures")
+        self.assertEqual(core.format_wait(3600), "1 heure")
+        self.assertEqual(core.format_wait(600), "10 minutes")
 
     def test_scope_error_is_explained(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())

@@ -75,7 +75,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -695,6 +695,7 @@ ERROR_MESSAGES = {
     "portee_manquante": "ce jeton n'a pas la portée « upload » : créez un jeton avec cette portée",
     "scope_insuffisant": "ce jeton n'a pas la portée « upload » : créez un jeton avec cette portée",
     "publication_interdite": "le compte n'a pas le droit de publier (permission torrent.upload)",
+    "nouveau_membre": "compte « Nouveau membre » : la publication n'est pas encore ouverte",
     "envoi_api_desactive": "l'envoi par l'API n'est pas activé sur ce site (API_TORRENT_SUBMISSION)",
     "trop_de_requetes": "trop de requêtes : le client ralentit",
     "trop_de_publications": "limite de publications par minute atteinte : augmentez delay_seconds",
@@ -1803,6 +1804,90 @@ def apply_seed_check(item: PreviewItem, settings: seed.SeedSettings) -> None:
         item.error = f"pas en seed : {exc}" if not str(exc).startswith("pas en seed") else str(exc)
 
 
+def format_wait(seconds: Optional[int]) -> str:
+    """171000 → « 47 heures » ; 5400 → « 2 heures » ; 600 → « 10 minutes »."""
+    if seconds is None:
+        return ""
+    seconds = max(0, int(seconds))
+    if seconds < 3600:
+        minutes = max(1, -(-seconds // 60))
+        return f"{minutes} minute{'s' if minutes > 1 else ''}"
+    hours = -(-seconds // 3600)  # arrondi au-dessus : on n'annonce jamais trop peu
+    return f"{hours} heure{'s' if hours > 1 else ''}"
+
+
+@dataclass
+class AccountStatus:
+    """Ce que /api/v1/moi dit du compte et du jeton."""
+
+    username: str = ""
+    role: str = ""
+    role_label: str = ""
+    upload_allowed: Optional[bool] = None  # None : le site ne le précise pas
+    reason: str = ""
+    message: str = ""
+    available_at: str = ""
+    wait_seconds: Optional[int] = None
+    token_scopes: Optional[list[str]] = None
+
+    @classmethod
+    def from_payload(cls, data: dict[str, Any]) -> "AccountStatus":
+        role = data.get("role") if isinstance(data.get("role"), dict) else {}
+        upload = data.get("upload") if isinstance(data.get("upload"), dict) else {}
+        scopes = data.get("token_scopes")
+        allowed = upload.get("allowed") if "allowed" in upload else None
+        return cls(
+            username=str(data.get("username") or ""),
+            role=str(role.get("name") or ""),
+            role_label=str(role.get("label") or role.get("name") or ""),
+            upload_allowed=allowed if isinstance(allowed, bool) else None,
+            reason=str(upload.get("reason") or ""),
+            message=str(upload.get("message") or ""),
+            available_at=str(upload.get("available_at") or ""),
+            wait_seconds=_int_or_none(upload.get("wait_seconds")),
+            token_scopes=[str(x) for x in scopes] if isinstance(scopes, list) else None,
+        )
+
+    def blocking_reason(self) -> Optional[str]:
+        """Message à afficher si ce compte ou ce jeton ne peut pas publier."""
+        if self.upload_allowed is False:
+            if self.reason == "nouveau_membre":
+                wait = format_wait(self.wait_seconds)
+                text = "Attention, vous êtes nouveau : l'upload ne peut pas encore se faire."
+                if wait:
+                    text += f" Il faut attendre encore {wait}."
+                if self.message:
+                    text += f"\n{self.message}"
+                return text
+            if self.message:
+                return self.message
+            if self.reason == "compte_restreint":
+                return "Votre compte est restreint : la publication est bloquée."
+            return "Votre compte n'a pas le droit de publier."
+        if self.token_scopes is not None and "upload" not in self.token_scopes:
+            return (
+                "Ce jeton n'a pas la portée « upload » : il ne peut pas publier.\n"
+                "Créez un jeton avec la portée « Publier des torrents » (Réglages → Accès et API)."
+            )
+        return None
+
+
+def fetch_account(config: Config) -> AccountStatus:
+    """Lit /api/v1/moi ; un échec n'empêche rien (le site refusera s'il le faut)."""
+    try:
+        status, payload = _request("GET", config.base_url + "/api/v1/moi", config.token, config.timeout_seconds)
+    except TransportError:
+        return AccountStatus()
+    if status != 200:
+        return AccountStatus()
+    return AccountStatus.from_payload(_error_payload(payload))
+
+
+# Refus qui vaudront pour tous les fichiers du lot : inutile de continuer.
+FATAL_ERRORS = {"nouveau_membre", "publication_interdite", "portee_insuffisante", "jeton_invalide",
+                "jeton_manquant", "envoi_api_desactive"}
+
+
 def check_seeders_after_upload(config: Config, torrent_ids: list[Any]) -> dict[Any, Optional[int]]:
     """Nombre de seeders vus par le tracker pour chaque torrent publié.
 
@@ -2128,6 +2213,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Seed       : {_seed_label(seeding)}")
     print("-" * 70)
 
+    if not args.offline:
+        account = fetch_account(config)
+        blocked = account.blocking_reason()
+        if account.username:
+            label = f" ({account.role_label})" if account.role_label else ""
+            print(f"Compte     : {account.username}{label}")
+        if blocked:
+            print(f"\n⚠ {blocked}\n", file=sys.stderr if not dry_run else sys.stdout)
+            if not dry_run:
+                print("Envoi annulé : rien n'a été envoyé.", file=sys.stderr)
+                return 4
+
     if not dry_run and to_send and not args.yes:
         if not confirm_upload(to_send, config.base_url):
             print("Annulé : rien n'a été envoyé.")
@@ -2149,6 +2246,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     }
 
     interrupted = False
+    stopped = False
     published: list[Any] = []
     try:
         for index, item in enumerate(items, start=1):
@@ -2160,13 +2258,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:
         interrupted = True
         print("\nInterrompu : le rapport contient les fichiers déjà traités.", file=sys.stderr)
+    except _StopBatch as stop:
+        stopped = True
+        print(f"\nLot arrêté : {stop}", file=sys.stderr)
     finally:
         report.close()
 
     if report.rows:
         print(f"\nRapport écrit : {report_path}")
 
-    if published and config.seeders_check_after_upload and not interrupted:
+    if published and config.seeders_check_after_upload and not interrupted and not stopped:
         print("\nSeeders vus par le tracker :")
         for torrent_id, seeders in check_seeders_after_upload(config, published).items():
             if seeders is None:
@@ -2192,6 +2293,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if interrupted:
         return 130
+    if stopped:
+        return 1
     return 0 if counters["failed"] == 0 and counters["invalid"] == 0 else 1
 
 
@@ -2281,6 +2384,8 @@ def _process_item(
     report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
                category=item.category_slug, status=result.report_status,
                http_status=result.http_status, id=result.torrent_id, message=result.message[:300])
+    if result.fatal:
+        raise _StopBatch(result.message)
     if result.paused:
         _pause(config)
     return result.torrent_id if result.counter in ("sent", "pending") else None
@@ -2299,6 +2404,7 @@ class SendResult:
     http_status: Any = ""
     response: dict[str, Any] = field(default_factory=dict)
     paused: bool = True  # faux si rien n'est parti (pas de pause utile)
+    fatal: bool = False  # refus valable pour tout le lot : arrêter
 
 
 def send_item(
@@ -2398,8 +2504,13 @@ def send_item(
         report_status = "uncertain"
     else:
         report_status = "failed"
+    code = str(response.get("error") or "")
+    if code == "nouveau_membre":
+        account = AccountStatus.from_payload({"upload": {"allowed": False, **response}})
+        message = account.blocking_reason() or message
     return SendResult("failed", report_status, f"✗ HTTP {status} — {message[:300]}", message,
-                      response.get("id", ""), status, response)
+                      response.get("id", ""), status, response,
+                      fatal=status in (401, 403, 404) and code in FATAL_ERRORS)
 
 
 def _tmdb_summary(info: dict[str, Any]) -> str:
@@ -2423,6 +2534,10 @@ def _tmdb_summary(info: dict[str, Any]) -> str:
 def _existing_is_own(response: dict[str, Any]) -> bool:
     existing = response.get("existing")
     return isinstance(existing, dict) and existing.get("is_own") is True
+
+
+class _StopBatch(Exception):
+    """Refus du site valable pour tout le lot (compte, jeton, API désactivée)."""
 
 
 def _seed_label(settings: seed.SeedSettings) -> str:

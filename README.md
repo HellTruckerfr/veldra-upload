@@ -223,6 +223,7 @@ veldra-upload --dir ./torrents --private-only --category films --csv lot.csv --e
 
 Codes de sortie : `0` tout va bien, `1` au moins un échec ou un fichier
 invalide, `2` erreur de configuration, `3` envoi annulé (pas de confirmation),
+`4` compte ou jeton qui ne peut pas encore publier,
 `130` interruption.
 
 ### Le fichier CSV
@@ -399,6 +400,12 @@ dans la fenêtre, statut `invalid` dans le rapport) et n'est jamais envoyé.
   indiqué par le site, puis retenté.
 - **Envoi déjà fait par ce compte** : si le site répond que le torrent existe
   déjà et qu'il appartient au compte du jeton, l'envoi est compté comme réussi.
+- **Grade du compte** : à la connexion, le client lit le grade et les droits
+  du jeton (`/api/v1/moi`). Un compte « Nouveau membre » ne peut pas encore
+  publier : le client l'annonce (« Attention, vous êtes nouveau… il faut
+  attendre encore X heures ») et bloque l'envoi. Il en va de même pour un
+  compte restreint ou un jeton sans la portée « upload ». Si le site refuse
+  malgré tout pendant le lot, le lot s'arrête au premier refus.
 - **Erreurs lisibles** : jeton invalide, portée « upload » absente, droit de
   publication manquant, API désactivée, champs refusés… sont expliqués en
   clair.
@@ -479,8 +486,8 @@ seulement la nouvelle version à télécharger.
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.5.0
-   git push origin v1.5.0
+   git tag v1.6.0
+   git push origin v1.6.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux

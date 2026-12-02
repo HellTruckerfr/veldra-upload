@@ -73,6 +73,8 @@ class UploadPreviewApp:
         self.catalog = core.Catalog.offline_catalog()
         self.connected = False
         self.username = ""
+        self.upload_blocked: Optional[str] = None
+        self.account = None
         self.publishing = False
         self.stop_requested = threading.Event()
         self.iid_by_item: dict[int, str] = {}
@@ -515,24 +517,28 @@ class UploadPreviewApp:
         except Exception as exc:  # noqa: BLE001
             self.queue.put(("connect_failed", f"Erreur inattendue : {exc.__class__.__name__}"))
             return
-        username = ""
-        try:
-            status, payload = core._request("GET", site + "/api/v1/moi", token, config.timeout_seconds)
-            if status == 200:
-                data = core._error_payload(payload)
-                username = str(data.get("username") or "")
-        except core.TransportError:
-            pass
-        self.queue.put(("connected", (site, token, catalog, username)))
+        account = core.fetch_account(config)
+        self.queue.put(("connected", (site, token, catalog, account)))
 
-    def _on_connected(self, site: str, token: str, catalog: core.Catalog, username: str) -> None:
+    def _on_connected(self, site: str, token: str, catalog: core.Catalog, account: "core.AccountStatus") -> None:
+        username = account.username
+        self.account = account
+        self.upload_blocked = account.blocking_reason()
         self.config.base_url = site
         self.config.token = token
         self.catalog = catalog
         self.connected = True
         self.username = username
         who = f" ({username})" if username else ""
-        self.account_var.set(f"Connecté{who} — {len(catalog.categories)} catégorie(s).")
+        role = f" — {account.role_label}" if account.role_label else ""
+        if self.upload_blocked and account.reason == "nouveau_membre":
+            wait = core.format_wait(account.wait_seconds)
+            status_text = f"Connecté{who}{role} — publication possible dans {wait}." if wait else f"Connecté{who}{role} — publication pas encore ouverte."
+        elif self.upload_blocked:
+            status_text = f"Connecté{who}{role} — publication impossible."
+        else:
+            status_text = f"Connecté{who}{role} — {len(catalog.categories)} catégorie(s)."
+        self.account_var.set(status_text)
         self.banner_var.set(
             f"CONNECTÉ à {site}{who}  ·  « Publier… » envoie réellement, après confirmation"
         )
@@ -544,7 +550,10 @@ class UploadPreviewApp:
         self.category_box.configure(values=["Auto (règles)"] + slugs)
         if self.category_var.get() not in slugs:
             self.category_var.set("Auto (règles)")
-        self.log_line(f"Connecté à {site}{who}.")
+        self.log_line(f"Connecté à {site}{who}{role}.")
+        if self.upload_blocked:
+            self.log_line("⚠ " + self.upload_blocked.replace("\n", " "))
+            messagebox.showwarning("Publication impossible pour l'instant", self.upload_blocked)
         if self.rows and self.folder:
             self.log_line("Nouvelle analyse avec les catégories et attributs du site…")
             self.start_scan()
@@ -553,6 +562,7 @@ class UploadPreviewApp:
     def _disconnect(self) -> None:
         self.connected = False
         self.username = ""
+        self.upload_blocked = None
         self.config.token = ""
         self.token_var.set("")
         self.catalog = core.Catalog.offline_catalog()
@@ -649,7 +659,7 @@ class UploadPreviewApp:
         busy = self.scanning or self.publishing
         self.scan_button.configure(state="disabled" if busy else "normal")
         self.export_button.configure(state="disabled" if busy else "normal")
-        can_publish = self.connected and not busy and any(self._sendable(row) for row in self.rows)
+        can_publish = self.connected and not busy and not self.upload_blocked and any(self._sendable(row) for row in self.rows)
         self.publish_button.configure(state="normal" if can_publish else "disabled")
         self.stop_button.configure(state="normal" if self.publishing else "disabled")
         self.connect_button.configure(state="disabled" if busy else "normal")
@@ -661,6 +671,9 @@ class UploadPreviewApp:
 
     def start_publish(self) -> None:
         if not self.connected or self.publishing or self.scanning:
+            return
+        if self.upload_blocked:
+            messagebox.showwarning("Publication impossible pour l'instant", self.upload_blocked)
             return
         try:
             state = core.load_state(self.state_path)
@@ -742,6 +755,10 @@ class UploadPreviewApp:
                            http_status=result.http_status, id=result.torrent_id,
                            message=result.message[:300])
                 self.queue.put(("published", (item, result)))
+                if result.fatal:
+                    self.queue.put(("publish_blocked", result.message))
+                    self.stop_requested.set()
+                    break
                 if result.paused and index < len(items):
                     # Pause découpée pour réagir vite au bouton « Arrêter ».
                     deadline = time.monotonic() + self.config.delay_seconds
@@ -962,6 +979,10 @@ class UploadPreviewApp:
                         self.tree.set(iid, "warning", result.label)
                         ok = result.counter in ("sent", "pending", "probable")
                         self.tree.item(iid, tags=("sent",) if ok else ("failed",))
+                elif kind == "publish_blocked":
+                    self.upload_blocked = str(payload)
+                    self.log_line(f"Lot arrêté : {payload}")
+                    messagebox.showwarning("Publication refusée par le site", str(payload))
                 elif kind == "publish_done":
                     counters, report_path, stopped = payload
                     labels = {"sent": "en ligne", "pending": "en attente de validation",
