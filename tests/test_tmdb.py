@@ -116,3 +116,43 @@ class ApplyTests(TorrentFixtureMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SiteModeTests(TorrentFixtureMixin, unittest.TestCase):
+    def test_site_mode_sends_lookup_and_falls_back(self) -> None:
+        import json as _json
+
+        path = self.write_torrent("a.torrent", self.valid_info(name=b"Matrix.1999.1080p.mkv"))
+        config = core.Config()
+        config.tmdb_mode = "site"
+        config.delay_seconds = 0
+        item = core.build_preview(config, path, Path("a.torrent"), {}, "films", core.Catalog.offline_catalog())
+        core.apply_site_tmdb(item, config)
+        self.assertEqual(item.description, "")
+        self.assertTrue(item.extra["tmdb_lookup"])
+        self.assertEqual(item.extra["tmdb_type"], "movie")
+
+        bodies: list[str] = []
+        answers = [
+            (422, {"error": "champs_invalides", "fields": {"description": ["vide"]}, "tmdb": {"status": "not_found"}}),
+            (201, {"id": 9, "status": "active", "warnings": []}),
+        ]
+
+        def fake(method, url, token, timeout, *, body=None, content_type=None):
+            bodies.append(body.decode("utf-8", "replace"))
+            status, payload = answers.pop(0)
+            return status, _json.dumps(payload).encode()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, "_request", fake), \
+                patch.object(core.time, "sleep", lambda *_: None):
+            state = {"version": 1, "uploads": {}}
+            result = core.send_item(config, item, state["uploads"], state, Path(tmp) / "state.json")
+        self.assertEqual(result.counter, "sent")
+        self.assertIn('name="tmdb_lookup"', bodies[0])
+        self.assertNotIn('name="tmdb_lookup"', bodies[1])
+        self.assertIn("Publication importée automatiquement", bodies[1])
+        self.assertIn("aucune fiche", result.label)
+
+    def test_applied_summary(self) -> None:
+        text = core._tmdb_summary({"status": "applied", "title": "Matrix", "year": 1999, "images": 2})
+        self.assertEqual(text, " — TMDB : Matrix (1999), 2 image(s)")

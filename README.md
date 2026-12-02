@@ -133,6 +133,7 @@ Principales clés de `config.json` :
 | `max_screenshots` | nombre maximal de captures jointes |
 | `data_dir`, `seed_check` | vérification du seed (voir plus bas) |
 | `qbittorrent_url`, `qbittorrent_username` | qBittorrent (mot de passe : `VELDRA_QBT_PASSWORD`) |
+| `tmdb_mode`, `tmdb_language` | fiches TMDB (clé : `VELDRA_TMDB_KEY` ou `tmdb.key`) |
 | `check_updates` | recherche de mise à jour au lancement de la fenêtre (`true`) |
 | `team_id`, `is_freeleech`, `is_exclusive`, `show_uploader` | options d'envoi par défaut |
 
@@ -214,6 +215,7 @@ veldra-upload --dir ./torrents --private-only --category films --csv lot.csv --e
 | `--donnees DOSSIER` | dossier des données : vérifie le seed avant l'envoi |
 | `--verif-seed MODE` | `rapide`, `complet`, `fichiers` ou `off` |
 | `--qbittorrent URL` | interface Web de qBittorrent (facultatif) |
+| `--tmdb MODE` | fiches TMDB : `off`, `own` (votre clé) ou `site` |
 | `--no-recursive` | ignore les sous-dossiers |
 | `--gui` | ouvre la fenêtre |
 | `--verbose` | détail des réponses d'erreur |
@@ -301,6 +303,29 @@ le fichier est ignoré avec `description trop courte (CSV)`.
 
 Les captures sont associées au torrent **exact** : l'image
 `MonFichier.Bonus.jpg` d'un autre torrent du même dossier n'est pas jointe.
+
+### Fiches TMDB (affiche, description, identifiants)
+
+Trois choix (champ **TMDB** de la fenêtre, `--tmdb`, ou `tmdb_mode`) :
+
+| Mode | Ce qui se passe |
+|---|---|
+| `off` — Pas de fiche TMDB | rien n'est cherché |
+| `own` — Ma clé TMDB | le client cherche lui-même le film ou la série avec **votre** clé TMDB, remplit la description (résumé, genres, sortie, note), `tmdb_id`, `imdb_id`, `tvdb_id`, puis le site ajoute l'affiche, l'image de fond et les genres |
+| `site` — Le site interroge TMDB | le site cherche la fiche avec **sa** clé (jamais visible) et remplit description, identifiants, genres, affiche et image de fond |
+
+- La clé personnelle est gratuite (themoviedb.org → Paramètres → API). Elle
+  reste masquée ; elle peut être mémorisée dans `tmdb.key` à côté du
+  programme (lisible par vous seul) ou fournie par `VELDRA_TMDB_KEY`.
+- Le mode `site` est **plus long** : chaque torrent est interrogé un par un
+  (300 fiches par heure et par compte au maximum).
+- Ce que vous fournissez n'est jamais remplacé : une description du CSV ou
+  d'un `.txt`, ou un `tmdb_id` du CSV, restent prioritaires. Le titre n'est
+  jamais modifié.
+- Si aucune fiche n'est trouvée, le torrent part avec la description
+  automatique.
+- Seules les catégories de films, séries, animation, documentaires,
+  émissions et spectacles sont concernées (`tmdb_categories`).
 
 ### Vérification du seed
 
@@ -454,8 +479,8 @@ seulement la nouvelle version à télécharger.
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.4.0
-   git push origin v1.4.0
+   git tag v1.5.0
+   git push origin v1.5.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux

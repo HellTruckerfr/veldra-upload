@@ -75,7 +75,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -864,10 +864,13 @@ def upload_torrent(
         ("description", description),
     ]
 
-    for key in ("team_id", "tmdb_id", "imdb_id", "tvdb_id"):
+    for key in ("team_id", "tmdb_id", "imdb_id", "tvdb_id", "tmdb_type"):
         value = extra.get(key)
         if value not in (None, ""):
             fields.append((key, str(value)))
+    if extra.get("tmdb_lookup"):
+        # Le site cherche la fiche TMDB avec sa clé et complète ce qui manque.
+        fields.append(("tmdb_lookup", "1"))
 
     for key in ("is_freeleech", "is_exclusive", "show_uploader"):
         if extra.get(key):
@@ -1697,6 +1700,38 @@ def app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _is_template_description(item: PreviewItem, config: Config) -> bool:
+    if item.meta is None:
+        return False
+    try:
+        template = config.description_template.format(
+            title=item.title, size=human_size(item.meta.size),
+            files=item.meta.file_count, filename=item.meta.path.name,
+        ).strip()
+    except (KeyError, IndexError, ValueError):
+        return False
+    return item.description == template
+
+
+def apply_site_tmdb(item: PreviewItem, config: Config) -> None:
+    """Mode « le site interroge TMDB » : prépare l'envoi de `tmdb_lookup`.
+
+    Une description automatique est retirée pour que le site la remplace par
+    celle de TMDB ; elle est gardée en secours si le site ne trouve rien.
+    """
+    if item.meta is None or item.error or config.tmdb_mode != "site":
+        return
+    if not tmdb.category_wants_tmdb(item.category_slug, config.tmdb_categories):
+        return
+    item.extra["tmdb_lookup"] = True
+    if not item.extra.get("tmdb_id"):
+        item.extra["tmdb_type"] = tmdb.parse_release_name(item.meta.name).kind
+    if _is_template_description(item, config):
+        item.extra["_fallback_description"] = item.description
+        item.description = ""
+    item.tmdb_note = "TMDB : fiche cherchée par le site à l'envoi"
+
+
 def apply_tmdb(
     item: PreviewItem,
     config: Config,
@@ -1735,15 +1770,14 @@ def apply_tmdb(
     if match.tvdb_id and not item.extra.get("tvdb_id"):
         item.extra["tvdb_id"] = match.tvdb_id
 
-    template = config.description_template.format(
-        title=item.title, size=human_size(item.meta.size),
-        files=item.meta.file_count, filename=item.meta.path.name,
-    ).strip()
-    if item.description == template:
+    if _is_template_description(item, config):
         item.description = match.description(item.meta.name, human_size(item.meta.size), item.meta.file_count)[
             :DESCRIPTION_MAX_LENGTH
         ]
-    item.extra["_tmdb_poster_url"] = match.poster_url
+    # Avec l'identifiant trouvé, le site télécharge l'affiche, l'image de fond
+    # et les genres ; il ne remplace jamais ce que le client envoie.
+    item.extra["tmdb_lookup"] = True
+    item.extra["tmdb_type"] = match.kind
     label = f"{match.title} ({match.year})" if match.year else match.title
     item.tmdb_note = f"TMDB : {label} — {'série' if match.kind == 'tv' else 'film'} #{match.tmdb_id}"
 
@@ -2059,6 +2093,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             and (args.force or item.meta.info_hash not in uploads)
         ):
             apply_tmdb(item, config, tmdb_lookup, overrides, relative)
+        apply_site_tmdb(item, config)
         items.append(item)
 
     if config.tmdb_mode == "site" and not dry_run:
@@ -2302,6 +2337,20 @@ def send_item(
         return SendResult("failed", "failed", f"✗ lecture impossible : {exc}", str(exc), paused=False)
 
     uncertain = bool(response.pop("_uncertain", False))
+
+    fallback = item.extra.get("_fallback_description")
+    tmdb_info = response.get("tmdb") if isinstance(response.get("tmdb"), dict) else {}
+    if status == 422 and fallback and not item.description and tmdb_info.get("status") == "not_found":
+        # Le site n'a pas trouvé de fiche : on renvoie avec la description
+        # automatique, sans redemander TMDB.
+        item.description = str(fallback)
+        item.extra.pop("tmdb_lookup", None)
+        item.extra.pop("tmdb_type", None)
+        time.sleep(max(config.delay_seconds, 0))
+        result = send_item(config, item, uploads, state, state_path)
+        result.label += " — TMDB : aucune fiche, description automatique"
+        return result
+
     message = explain_error(status, response) if status >= 400 else ""
 
     if status == 201:
@@ -2314,6 +2363,7 @@ def send_item(
         else:
             counter, label = "sent", f"en ligne (id {torrent_id})"
         suffix = f" — avertissements : {', '.join(map(str, warnings))}" if warnings else ""
+        suffix += _tmdb_summary(tmdb_info)
         return SendResult(counter, state_status, f"✓ {label}{suffix}", ", ".join(map(str, warnings)),
                           torrent_id, status, response)
 
@@ -2350,6 +2400,24 @@ def send_item(
         report_status = "failed"
     return SendResult("failed", report_status, f"✗ HTTP {status} — {message[:300]}", message,
                       response.get("id", ""), status, response)
+
+
+def _tmdb_summary(info: dict[str, Any]) -> str:
+    status = str(info.get("status") or "")
+    if not status:
+        return ""
+    if status == "applied":
+        title = info.get("title") or "?"
+        year = f" ({info['year']})" if info.get("year") else ""
+        images = info.get("images")
+        return f" — TMDB : {title}{year}" + (f", {images} image(s)" if images else "")
+    labels = {
+        "not_found": "aucune fiche trouvée",
+        "not_applicable": "sans objet pour cette catégorie",
+        "quota": "quota horaire atteint (300 fiches)",
+        "unavailable": "TMDB indisponible côté site",
+    }
+    return f" — TMDB : {labels.get(status, status)}"
 
 
 def _existing_is_own(response: dict[str, Any]) -> bool:

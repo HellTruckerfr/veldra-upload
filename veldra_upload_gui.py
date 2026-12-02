@@ -695,6 +695,12 @@ class UploadPreviewApp:
                 else "\n⚠ Seed NON vérifié : indiquez le dossier des données pour\n"
                 "écarter les torrents que vous ne partagez pas.\n"
             )
+            + (
+                "\nFiches TMDB cherchées par le site : l'envoi est plus long,\n"
+                "chaque torrent est interrogé un par un.\n"
+                if self.config.tmdb_mode == "site"
+                else ""
+            )
             + f"Durée estimée : {minutes:.0f} min environ.",
             icon="warning",
             default="no",
@@ -879,6 +885,7 @@ class UploadPreviewApp:
                     filtered += 1
                 else:
                     core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
+                    core.apply_site_tmdb(item, self.config)
                     core.apply_seed_check(item, seeding)
                     self.queue.put(("row", item))
 
@@ -1079,7 +1086,11 @@ class UploadPreviewApp:
 
         self.detail_description.configure(state="normal")
         self.detail_description.delete("1.0", "end")
-        self.detail_description.insert("1.0", item.description or "(aucune description)")
+        if not item.description and item.extra.get("tmdb_lookup"):
+            shown = "(remplie par le site à partir de la fiche TMDB)"
+        else:
+            shown = item.description or "(aucune description)"
+        self.detail_description.insert("1.0", shown)
         self.detail_description.configure(state="disabled")
 
     def export_csv(self) -> None:

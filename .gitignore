@@ -1,5 +1,6 @@
 # Données locales : jeton, état, rapports
 config.json
+tmdb.key
 state.json
 .state.json.*.tmp
 upload-report-*.csv

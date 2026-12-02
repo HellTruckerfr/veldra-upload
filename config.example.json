@@ -56,5 +56,7 @@
   "seed_check": "rapide",
   "qbittorrent_url": null,
   "qbittorrent_username": "",
-  "seeders_check_after_upload": true
+  "seeders_check_after_upload": true,
+  "tmdb_mode": "off",
+  "tmdb_language": "fr-FR"
 }
