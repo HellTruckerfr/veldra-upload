@@ -1829,6 +1829,8 @@ class AccountStatus:
     available_at: str = ""
     wait_seconds: Optional[int] = None
     token_scopes: Optional[list[str]] = None
+    token_can_upload: Optional[bool] = None
+    staff: bool = False
 
     @classmethod
     def from_payload(cls, data: dict[str, Any]) -> "AccountStatus":
@@ -1846,6 +1848,8 @@ class AccountStatus:
             available_at=str(upload.get("available_at") or ""),
             wait_seconds=_int_or_none(upload.get("wait_seconds")),
             token_scopes=[str(x) for x in scopes] if isinstance(scopes, list) else None,
+            token_can_upload=data.get("token_can_upload") if isinstance(data.get("token_can_upload"), bool) else None,
+            staff=role.get("staff") is True,
         )
 
     def blocking_reason(self) -> Optional[str]:
@@ -1864,7 +1868,12 @@ class AccountStatus:
             if self.reason == "compte_restreint":
                 return "Votre compte est restreint : la publication est bloquée."
             return "Votre compte n'a pas le droit de publier."
-        if self.token_scopes is not None and "upload" not in self.token_scopes:
+        if self.token_can_upload is False:
+            return (
+                "Ce jeton ne permet pas de publier : dans Paramètres > Accès, cliquez sur "
+                "« Autoriser la publication » à côté de ce jeton."
+            )
+        if self.token_can_upload is None and self.token_scopes is not None and "upload" not in self.token_scopes:
             return (
                 "Ce jeton n'a pas la portée « upload » : il ne peut pas publier.\n"
                 "Créez un jeton avec la portée « Publier des torrents » (Réglages → Accès et API)."

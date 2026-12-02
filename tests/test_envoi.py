@@ -306,6 +306,15 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn("portée « upload »", err)
 
+    def test_token_without_publication_right_is_blocked(self) -> None:
+        self.write_torrent("a.torrent", self.valid_info())
+        server = FakeServer([])
+        server.account = {**MEMBER, "token_can_upload": False,
+                          "role": {"name": "admin", "label": "Admin", "staff": True}}
+        code, _, err = self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(code, 4)
+        self.assertIn("« Autoriser la publication »", err)
+
     def test_newcomer_refusal_stops_the_batch(self) -> None:
         self.write_torrent("a.torrent", self.valid_info(name=b"A"))
         self.write_torrent("b.torrent", self.valid_info(name=b"B"))
