@@ -1101,7 +1101,8 @@ class UploadPreviewApp:
             if item.attribute_labels:
                 extras.append(f"attributs : {', '.join(item.attribute_labels)}")
             if meta.announce:
-                extras.append(f"annonce : {meta.announce}")
+                # La clé personnelle (passkey) de l'annonce n'est jamais affichée.
+                extras.append(f"annonce : {core.mask_announce(meta.announce)}")
             extras.append(f"fichier : {item.path}")
             self.detail_files_var.set("\n".join(extras))
 

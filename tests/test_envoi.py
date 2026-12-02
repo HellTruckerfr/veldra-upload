@@ -422,6 +422,23 @@ class ScreenshotTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertEqual(found, ["Film.2024.jpg", "Film.2024-1.png", "Film.2024_2.webp", "Film.2024 (3).jpg"])
 
 
+class DefaultRulesTests(unittest.TestCase):
+    def test_default_categories(self) -> None:
+        catalog = core.Catalog.offline_catalog()
+        config = core.Config()
+        cases = {
+            "Un.Film.2025.FRENCH.1080p.WEBrip.x265-GROUPE.mkv": "films",
+            "Une.Serie.S01E01.1080p.WEB": "series",
+            "Album.Libre.FLAC": "musique",
+        }
+        for title, expected in cases.items():
+            found = core.resolve_category_id(config, None, None, title, catalog)
+            self.assertEqual(catalog.slug_for(found), expected, title)
+
+    def test_passkey_is_masked(self) -> None:
+        self.assertNotIn("abc123", core.mask_announce("https://tracker.veldra.cc/announce?passkey=abc123"))
+
+
 class BaseUrlTests(unittest.TestCase):
     def test_https_is_required(self) -> None:
         self.assertEqual(core.validate_base_url("https://veldra.cc/"), "https://veldra.cc")

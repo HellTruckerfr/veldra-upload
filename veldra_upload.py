@@ -75,7 +75,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -166,6 +166,45 @@ def configure_stdout() -> None:
 # ---------------------------------------------------------------------------
 
 
+# Règles par défaut (utilisées aussi quand l'exécutable n'a pas de config.json
+# à côté) : l'ordre compte, la première qui correspond l'emporte. Les vidéos
+# reconnues à leur qualité vont en « films » après les séries.
+DEFAULT_CATEGORY_RULES: list[dict[str, str]] = [
+    {
+        "pattern": "(?i)\\b(xxx|porn|hentai|adult)\\b",
+        "category": "xxx"
+    },
+    {
+        "pattern": "(?i)\\bS\\d{1,2}(E\\d{1,2})?\\b",
+        "category": "series"
+    },
+    {
+        "pattern": "(?i)\\b(saison|season|integrale|intégrale)\\b",
+        "category": "series"
+    },
+    {
+        "pattern": "(?i)\\b(flac|mp3|album|discographie|discography|ost|bande originale)\\b",
+        "category": "musique"
+    },
+    {
+        "pattern": "(?i)\\b(repack|fitgirl|dodi|codex|skidrow|empress|gog|steam|ps[45]|switch)\\b",
+        "category": "jeux-video"
+    },
+    {
+        "pattern": "(?i)\\b(epub|pdf|mobi|cbz|cbr|livre|book|roman)\\b",
+        "category": "livres-bd"
+    },
+    {
+        "pattern": "(?i)\\b(linux|ubuntu|debian|windows|macos|logiciel|software|portable)\\b",
+        "category": "logiciels"
+    },
+    {
+        "pattern": "(?i)\\b(2160p|1080p|720p|576p|480p|4k|uhd|bluray|blu-ray|bdrip|brrip|remux|web-?dl|webrip|hdlight|dvdrip|hdtv|x264|x265|h264|h265|hevc)\\b",
+        "category": "films"
+    }
+]
+
+
 @dataclass
 class Config:
     base_url: str = "https://veldra.cc"
@@ -195,7 +234,7 @@ class Config:
         "\n"
         "Fiche à compléter par l'équipe si nécessaire."
     )
-    category_rules: list[dict[str, str]] = field(default_factory=list)
+    category_rules: list[dict[str, str]] = field(default_factory=lambda: [dict(r) for r in DEFAULT_CATEGORY_RULES])
     # Règles d'attributs : {"pattern": regex sur le titre, "attribute":
     # "groupe:valeur"} ajoutent une valeur d'attribut quand le titre correspond.
     attribute_rules: list[dict[str, str]] = field(default_factory=list)
@@ -561,6 +600,12 @@ def _read_pieces(info: dict[bytes, Any], total_size: int) -> tuple[int, int]:
         )
 
     return piece_length, piece_count
+
+
+def mask_announce(url: str) -> str:
+    """Masque la clé personnelle d'une adresse d'annonce (passkey, chemin)."""
+    masked = re.sub(r"(?i)((?:passkey|pk|key|token|authkey|torrent_pass)=)[^&]+", r"\1…", url)
+    return re.sub(r"/[0-9a-fA-F]{24,}(?=/|$)", "/…", masked)
 
 
 def _is_http_url(url: str) -> bool:

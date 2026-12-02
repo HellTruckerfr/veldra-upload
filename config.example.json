@@ -48,6 +48,10 @@
     {
       "pattern": "(?i)\\b(linux|ubuntu|debian|windows|macos|logiciel|software|portable)\\b",
       "category": "logiciels"
+    },
+    {
+      "pattern": "(?i)\\b(2160p|1080p|720p|576p|480p|4k|uhd|bluray|blu-ray|bdrip|brrip|remux|web-?dl|webrip|hdlight|dvdrip|hdtv|x264|x265|h264|h265|hevc)\\b",
+      "category": "films"
     }
   ],
   "attribute_rules": [],

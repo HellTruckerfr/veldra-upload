@@ -486,8 +486,8 @@ seulement la nouvelle version à télécharger.
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.6.0
-   git push origin v1.6.0
+   git tag v1.7.0
+   git push origin v1.7.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux
