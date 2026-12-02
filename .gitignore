@@ -1,0 +1,13 @@
+# Données locales : jeton, état, rapports
+config.json
+state.json
+.state.json.*.tmp
+upload-report-*.csv
+apercu-veldra-*.csv
+
+# Python et PyInstaller
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec

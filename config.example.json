@@ -1,0 +1,54 @@
+{
+  "base_url": "https://veldra.cc",
+  "token": "",
+  "default_category": "autres",
+  "delay_seconds": 1.5,
+  "timeout_seconds": 90,
+  "max_retries": 3,
+  "recursive": true,
+  "visibility": "all",
+  "is_freeleech": false,
+  "is_exclusive": false,
+  "show_uploader": false,
+  "team_id": null,
+  "max_screenshots": 10,
+  "description_template": "Publication importée automatiquement.\n\nTitre : {title}\nTaille : {size}\nFichiers : {files}\nFichier source : {filename}\n\nFiche à compléter par l'équipe si nécessaire.",
+  "screenshot_extensions": [
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif"
+  ],
+  "category_rules": [
+    {
+      "pattern": "(?i)\\b(xxx|porn|hentai|adult)\\b",
+      "category": "xxx"
+    },
+    {
+      "pattern": "(?i)\\bS\\d{1,2}(E\\d{1,2})?\\b",
+      "category": "series"
+    },
+    {
+      "pattern": "(?i)\\b(saison|season|integrale|intégrale)\\b",
+      "category": "series"
+    },
+    {
+      "pattern": "(?i)\\b(flac|mp3|album|discographie|discography|ost|bande originale)\\b",
+      "category": "musique"
+    },
+    {
+      "pattern": "(?i)\\b(repack|fitgirl|dodi|codex|skidrow|empress|gog|steam|ps[45]|switch)\\b",
+      "category": "jeux-video"
+    },
+    {
+      "pattern": "(?i)\\b(epub|pdf|mobi|cbz|cbr|livre|book|roman)\\b",
+      "category": "livres-bd"
+    },
+    {
+      "pattern": "(?i)\\b(linux|ubuntu|debian|windows|macos|logiciel|software|portable)\\b",
+      "category": "logiciels"
+    }
+  ],
+  "attribute_rules": []
+}

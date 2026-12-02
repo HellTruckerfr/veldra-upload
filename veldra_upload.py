@@ -1,0 +1,2037 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Client d'upload en masse pour Veldra.
+
+Il utilise l'endpoint officiel de l'API v1 :
+
+    POST /api/v1/torrents        (multipart/form-data)
+
+Cet endpoint n'existe que si le serveur l'a activé :
+
+    API_TORRENT_SUBMISSION=true      (dans le .env du site)
+
+et si le porteur du jeton détient la permission `torrent.upload`.
+
+Le jeton personnel se crée dans : Réglages → Accès et API, avec la portée « upload ».
+Il commence par `atlas_` et doit être passé en `Authorization: Bearer …`
+(l'endpoint refuse volontairement le jeton dans l'URL ou dans X-Api-Token).
+
+Le script, pour chaque fichier `.torrent` :
+
+  1. lit les métadonnées du torrent (bencode) : nom, taille, nombre de fichiers,
+     info_hash, torrent privé ou public ;
+  2. choisit un titre (métadonnée du torrent, CSV, ou nom de fichier) ;
+  3. choisit une catégorie (override CLI, CSV, règles par mot-clé, défaut) ;
+  4. construit une description (CSV, fichier `.txt` voisin, ou gabarit) ;
+  5. joint le `.nfo` et les captures d'écran voisines s'il y en a ;
+  6. envoie le tout à l'API et enregistre le résultat dans un état local pour
+     pouvoir reprendre un import interrompu sans redoubler les publications.
+
+Aucune dépendance : bibliothèque standard uniquement (Python 3.9+).
+
+Par défaut, rien n'est envoyé : le client simule. La publication réelle
+demande `--envoyer`, puis une confirmation (ou `--oui`).
+
+Exemples :
+
+    python3 veldra_upload.py --dir ./torrents                      # simulation
+    python3 veldra_upload.py --dir ./torrents --category films --envoyer
+    python3 veldra_upload.py --dir ./torrents --csv uploads.csv --envoyer
+
+    # Vérifier le jeton et lister les catégories connues du site
+    python3 veldra_upload.py --list-categories
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import http.client
+import json
+import mimetypes
+import os
+import re
+import socket
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from urllib.parse import urlparse
+
+# ---------------------------------------------------------------------------
+# Constantes
+# ---------------------------------------------------------------------------
+
+__version__ = "1.1.0"
+
+USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
+
+# Le serveur refuse une description de moins de 20 caractères (et de plus de
+# 20 000) : on le vérifie avant l'envoi pour ne pas gaspiller une requête.
+DESCRIPTION_MIN_LENGTH = 20
+DESCRIPTION_MAX_LENGTH = 20_000
+
+# Seuls ces hôtes peuvent être joints en http simple (développement local) :
+# partout ailleurs, le jeton ne voyage qu'en https.
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+STATE_VERSION = 1
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+# Statuts de l'API qui justifient une nouvelle tentative.
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+# Catégories connues du dépôt, utilisées uniquement en mode hors-ligne (démo,
+# prévisualisation) : les identifiants réels sont toujours relus depuis l'API
+# avant un envoi.
+OFFLINE_CATEGORY_IDS: dict[str, int] = {
+    "films": 1,
+    "series": 2,
+    "musique": 3,
+    "jeux-video": 4,
+    "logiciels": 5,
+    "livres-bd": 6,
+    "xxx": 7,
+    "autres": 8,
+    "client-atlastorrent": 9,
+}
+
+# Filtre de visibilité : un torrent est « privé » quand son bloc `info`
+# contient `private: 1`, sinon il est public.
+VISIBILITIES = ("all", "private", "public")
+VISIBILITY_LABELS = {
+    "all": "tous",
+    "private": "privés uniquement",
+    "public": "publics uniquement",
+}
+
+
+def normalize_visibility(value: str) -> str:
+    """Accepte les formes françaises et anglaises, retourne une valeur canonique."""
+    cleaned = str(value).strip().lower()
+    aliases = {
+        "all": "all",
+        "tous": "all",
+        "tout": "all",
+        "private": "private",
+        "prive": "private",
+        "privé": "private",
+        "prives": "private",
+        "privés": "private",
+        "public": "public",
+        "publics": "public",
+        "publique": "public",
+        "publiques": "public",
+    }
+    if cleaned not in aliases:
+        raise ValueError(
+            f"visibilité inconnue : {value!r} (attendu : all, private ou public)"
+        )
+    return aliases[cleaned]
+
+
+def matches_visibility(meta: TorrentMeta, visibility: str) -> bool:
+    """Indique si un torrent passe le filtre privé/public demandé."""
+    if visibility == "private":
+        return meta.private
+    if visibility == "public":
+        return not meta.private
+    return True
+
+
+def configure_stdout() -> None:
+    """Force l'UTF-8 quand c'est possible (Windows cp1252, redirections)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Config:
+    base_url: str = "https://veldra.cc"
+    token: str = ""
+    default_category: Optional[str] = "autres"
+    delay_seconds: float = 1.5
+    timeout_seconds: float = 90.0
+    max_retries: int = 3
+    recursive: bool = True
+    # « all » envoie tout, « private » seulement les torrents privés,
+    # « public » seulement les torrents publics.
+    visibility: str = "all"
+    is_freeleech: bool = False
+    is_exclusive: bool = False
+    show_uploader: bool = False
+    team_id: Optional[int] = None
+    max_screenshots: int = 10
+    description_template: str = (
+        "Publication importée automatiquement.\n"
+        "\n"
+        "Titre : {title}\n"
+        "Taille : {size}\n"
+        "Fichiers : {files}\n"
+        "Fichier source : {filename}\n"
+        "\n"
+        "Fiche à compléter par l'équipe si nécessaire."
+    )
+    category_rules: list[dict[str, str]] = field(default_factory=list)
+    # Règles d'attributs : {"pattern": regex sur le titre, "attribute":
+    # "groupe:valeur"} ajoutent une valeur d'attribut quand le titre correspond.
+    attribute_rules: list[dict[str, str]] = field(default_factory=list)
+    screenshot_extensions: tuple[str, ...] = IMAGE_EXTENSIONS
+
+
+def validate_base_url(url: str) -> str:
+    """Impose https : le jeton ne doit jamais circuler en clair.
+
+    Seul un serveur de développement local (localhost) peut être joint en http.
+    """
+    cleaned = str(url).strip().rstrip("/")
+    try:
+        parts = urlparse(cleaned)
+    except ValueError as exc:
+        raise SystemExit(f"Adresse du site invalide : {url!r}") from exc
+
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+
+    if not host:
+        raise SystemExit(f"Adresse du site invalide : {url!r} (exemple : https://veldra.cc)")
+    if parts.username or parts.password:
+        raise SystemExit("L'adresse du site ne doit pas contenir d'identifiants.")
+    if parts.query or parts.fragment:
+        raise SystemExit("L'adresse du site ne doit pas contenir de paramètres (?…, #…).")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and host in LOCAL_HOSTS:
+        return cleaned
+    raise SystemExit(
+        f"Adresse refusée : {cleaned}\n"
+        "Le client n'envoie le jeton qu'en https (exemple : https://veldra.cc)."
+    )
+
+
+def load_config(path: Path) -> Config:
+    """Charge un fichier JSON de configuration, avec des valeurs par défaut."""
+    data: dict[str, Any] = {}
+
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Configuration illisible ({path}) : {exc}") from exc
+        if not isinstance(data, dict):
+            raise SystemExit(f"La configuration {path} doit être un objet JSON.")
+
+    config = Config()
+
+    for key, value in data.items():
+        if key == "category_rules":
+            if not isinstance(value, list):
+                raise SystemExit("category_rules doit être une liste.")
+            config.category_rules = [
+                {"pattern": str(rule["pattern"]), "category": str(rule["category"])}
+                for rule in value
+                if isinstance(rule, dict) and "pattern" in rule and "category" in rule
+            ]
+        elif key == "attribute_rules":
+            if not isinstance(value, list):
+                raise SystemExit("attribute_rules doit être une liste.")
+            config.attribute_rules = [
+                {"pattern": str(rule["pattern"]), "attribute": str(rule["attribute"])}
+                for rule in value
+                if isinstance(rule, dict) and "pattern" in rule and "attribute" in rule
+            ]
+        elif key == "screenshot_extensions":
+            if isinstance(value, list):
+                config.screenshot_extensions = tuple(str(v).lower() for v in value)
+        elif hasattr(config, key):
+            setattr(config, key, value)
+
+    # Les variables d'environnement l'emportent, sans jamais écrire le jeton
+    # sur disque ni l'afficher.
+    config.base_url = os.environ.get("VELDRA_BASE_URL", config.base_url)
+    config.token = os.environ.get("VELDRA_API_TOKEN", config.token)
+    if os.environ.get("VELDRA_DEFAULT_CATEGORY"):
+        config.default_category = os.environ["VELDRA_DEFAULT_CATEGORY"]
+    if os.environ.get("VELDRA_VISIBILITY"):
+        config.visibility = os.environ["VELDRA_VISIBILITY"]
+
+    try:
+        config.visibility = normalize_visibility(str(config.visibility))
+    except ValueError as exc:
+        raise SystemExit(f"Configuration : {exc}") from exc
+
+    config.base_url = validate_base_url(config.base_url)
+    config.description_template = str(config.description_template)
+    config.screenshot_extensions = tuple(
+        ext if ext.startswith(".") else "." + ext for ext in config.screenshot_extensions
+    )
+
+    return config
+
+
+# ---------------------------------------------------------------------------
+# Lecture des fichiers .torrent (bencode minimal)
+# ---------------------------------------------------------------------------
+
+
+class BencodeError(ValueError):
+    pass
+
+
+# Bornes alignées sur le lecteur PHP du site (TorrentFileReader) : un fichier
+# qui les dépasse est refusé à la publication, donc autant le signaler avant.
+MAX_TORRENT_BYTES = 2_097_152
+MAX_TORRENT_FILES = 20_000
+MAX_BENCODE_DEPTH = 32
+MAX_ANNOUNCERS = 16
+
+
+def _bdecode(
+    data: bytes,
+    index: int,
+    spans: dict[str, tuple[int, int]],
+    depth: int = 0,
+) -> tuple[Any, int]:
+    """Décode un objet bencode strict et mémorise le bloc `info` brut.
+
+    Le décodeur suit la spécification BitTorrent : entiers canoniques, longueurs
+    de chaînes sans zéro initial, clés de dictionnaire triées et uniques, pas de
+    données après la fin. C'est ce que le serveur applique aussi.
+    """
+    if depth > MAX_BENCODE_DEPTH:
+        raise BencodeError("Structure trop imbriquée.")
+
+    if index >= len(data):
+        raise BencodeError("Fin de fichier inattendue.")
+
+    marker = data[index : index + 1]
+
+    if marker == b"i":
+        end = data.find(b"e", index)
+        if end < 0:
+            raise BencodeError("Entier bencode non terminé.")
+        raw = data[index + 1 : end]
+        if re.fullmatch(rb"(?:0|-?[1-9][0-9]*)", raw) is None:
+            raise BencodeError("Entier bencode mal formé.")
+        return int(raw), end + 1
+
+    if marker == b"l":
+        index += 1
+        values: list[Any] = []
+        while True:
+            if index >= len(data):
+                raise BencodeError("Liste bencode non terminée.")
+            if data[index : index + 1] == b"e":
+                return values, index + 1
+            value, index = _bdecode(data, index, spans, depth + 1)
+            values.append(value)
+
+    if marker == b"d":
+        index += 1
+        values: dict[bytes, Any] = {}
+        previous_key: Optional[bytes] = None
+        while True:
+            if index >= len(data):
+                raise BencodeError("Dictionnaire bencode non terminé.")
+            if data[index : index + 1] == b"e":
+                return values, index + 1
+
+            key, index = _bdecode(data, index, spans, depth + 1)
+            if not isinstance(key, bytes):
+                raise BencodeError("Clé de dictionnaire invalide.")
+            if previous_key is not None and key <= previous_key:
+                raise BencodeError("Clés de dictionnaire non triées ou dupliquées.")
+            previous_key = key
+
+            value_start = index
+            value, index = _bdecode(data, index, spans, depth + 1)
+            if key == b"info" and depth == 0 and "info" not in spans:
+                spans["info"] = (value_start, index)
+            values[key] = value
+
+    if marker.isdigit():
+        colon = data.find(b":", index)
+        if colon < 0:
+            raise BencodeError("Chaîne bencode sans longueur.")
+        raw = data[index:colon]
+        if re.fullmatch(rb"(?:0|[1-9][0-9]*)", raw) is None:
+            raise BencodeError("Longueur de chaîne mal formée.")
+        length = int(raw)
+        start = colon + 1
+        end = start + length
+        if end > len(data):
+            raise BencodeError("Chaîne bencode tronquée.")
+        return data[start:end], end
+
+    raise BencodeError(f"Type bencode inconnu : {marker!r}")
+
+
+def human_size(size: int) -> str:
+    units = ("o", "Kio", "Mio", "Gio", "Tio", "Pio")
+    value = float(size)
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            return f"{value:.2f} {unit}" if unit != "o" else f"{int(value)} o"
+        value /= 1024
+    return f"{size} o"
+
+
+@dataclass
+class TorrentMeta:
+    path: Path
+    name: str
+    info_hash: str
+    size: int
+    file_count: int
+    private: bool
+    announce: Optional[str]
+    announce_urls: list[str] = field(default_factory=list)
+    piece_length: int = 0
+    piece_count: int = 0
+
+    @property
+    def is_public(self) -> bool:
+        """Même définition que le site : pas privé, mais avec un annonceur."""
+        return not self.private and bool(self.announce_urls)
+
+    @property
+    def kind(self) -> str:
+        if self.private:
+            return "privé"
+        if self.is_public:
+            return "public"
+        return "sans tracker"
+
+
+def _decode_utf8(value: bytes, label: str) -> str:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BencodeError(f"{label} n'est pas lisible (UTF-8).") from exc
+
+
+def _read_name(info: dict[bytes, Any]) -> str:
+    raw = info.get(b"name")
+    if not isinstance(raw, bytes):
+        raise BencodeError("Le fichier .torrent ne nomme pas son contenu.")
+
+    name = _decode_utf8(raw, "Le nom du contenu").strip()
+    if not name:
+        raise BencodeError("Le fichier .torrent ne nomme pas son contenu.")
+
+    return name[:255]
+
+
+def _safe_path(segments: list[Any]) -> str:
+    """Valide les segments de chemin, comme le lecteur PHP du site."""
+    clean: list[str] = []
+
+    for segment in segments:
+        if not isinstance(segment, bytes) or segment in (b"", b".", b".."):
+            raise BencodeError("Un chemin de fichier du .torrent est invalide.")
+        if b"\0" in segment or b"/" in segment or b"\\" in segment:
+            raise BencodeError("Un chemin de fichier du .torrent est invalide.")
+        clean.append(_decode_utf8(segment, "Un chemin de fichier du .torrent"))
+
+    if not clean:
+        raise BencodeError("Un chemin de fichier du .torrent est vide.")
+
+    return "/".join(clean)[:190]
+
+
+def _read_files(info: dict[bytes, Any]) -> tuple[int, int]:
+    """Retourne (taille totale, nombre de fichiers) après validation."""
+    if b"files" not in info:
+        length = info.get(b"length")
+        if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+            raise BencodeError("Le fichier .torrent ne déclare pas de taille.")
+        return length, 1
+
+    files = info.get(b"files")
+    if not isinstance(files, list) or not files:
+        raise BencodeError("Le fichier .torrent ne décrit aucun fichier.")
+    if len(files) > MAX_TORRENT_FILES:
+        raise BencodeError("Le fichier .torrent décrit trop de fichiers.")
+
+    total = 0
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise BencodeError("Un fichier décrit dans le .torrent est illisible.")
+
+        path = entry.get(b"path")
+        if not isinstance(path, list):
+            raise BencodeError("Un fichier décrit dans le .torrent est illisible.")
+        _safe_path(path)
+
+        length = entry.get(b"length")
+        if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+            raise BencodeError("Un fichier décrit dans le .torrent n'a pas de taille.")
+        total += length
+
+    return total, len(files)
+
+
+def _read_pieces(info: dict[bytes, Any], total_size: int) -> tuple[int, int]:
+    """Valide `piece length` et `pieces`, puis retourne (taille, nombre).
+
+    Ce sont les champs qui rendent un .torrent réellement téléchargeable : sans
+    eux, le fichier décrit un contenu mais aucun client ne peut vérifier les
+    blocs reçus. Le lecteur PHP du site ne les contrôle pas encore, mais un
+    .torrent qui les omet ou les incohérent n'est pas un torrent valide.
+    """
+    piece_length = info.get(b"piece length")
+    if (
+        not isinstance(piece_length, int)
+        or isinstance(piece_length, bool)
+        or piece_length <= 0
+    ):
+        raise BencodeError("Le fichier .torrent ne déclare pas de taille de pièce valide.")
+
+    pieces = info.get(b"pieces")
+    if not isinstance(pieces, bytes) or not pieces:
+        raise BencodeError("Le fichier .torrent ne contient pas d'empreintes de pièces.")
+
+    if len(pieces) % 20 != 0:
+        raise BencodeError(
+            "La liste des empreintes de pièces est mal formée (longueur non multiple de 20)."
+        )
+
+    piece_count = len(pieces) // 20
+    expected = (total_size + piece_length - 1) // piece_length if total_size else 0
+    if expected != piece_count:
+        raise BencodeError(
+            f"Le nombre d'empreintes de pièces ({piece_count}) ne correspond pas "
+            f"à la taille annoncée ({expected} attendues)."
+        )
+
+    return piece_length, piece_count
+
+
+def _is_http_url(url: str) -> bool:
+    try:
+        parts = urlparse(url)
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+
+
+def _read_announce_urls(metainfo: dict[bytes, Any]) -> list[str]:
+    """Annonceurs http(s), dédupliqués et bornés, comme le site."""
+    raw: list[bytes] = []
+
+    announce = metainfo.get(b"announce")
+    if isinstance(announce, bytes) and announce:
+        raw.append(announce)
+
+    tiers = metainfo.get(b"announce-list")
+    if isinstance(tiers, list):
+        for tier in tiers:
+            if not isinstance(tier, list):
+                continue
+            for url in tier:
+                if isinstance(url, bytes) and url:
+                    raw.append(url)
+
+    urls: list[str] = []
+    for raw_url in raw:
+        if len(urls) >= MAX_ANNOUNCERS:
+            break
+        try:
+            text = raw_url.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if _is_http_url(text) and text not in urls:
+            urls.append(text)
+
+    return urls
+
+
+def read_torrent(path: Path) -> TorrentMeta:
+    """Lit et valide un .torrent avec les mêmes règles que le serveur.
+
+    Toute anomalie lève `BencodeError` avec un message lisible ; l'appelant la
+    transforme en avertissement rouge plutôt qu'en simple « illisible ».
+    """
+    data = path.read_bytes()
+
+    if not data:
+        raise BencodeError("Le fichier .torrent est vide.")
+    if len(data) > MAX_TORRENT_BYTES:
+        raise BencodeError("Le fichier .torrent est trop volumineux (maximum 2 Mio).")
+
+    spans: dict[str, tuple[int, int]] = {}
+    decoded, position = _bdecode(data, 0, spans)
+    if position != len(data):
+        raise BencodeError("Données superflues après la fin du contenu.")
+
+    if not isinstance(decoded, dict) or b"info" not in decoded or "info" not in spans:
+        raise BencodeError("Ce fichier .torrent ne contient pas de section « info ».")
+
+    info = decoded[b"info"]
+    if not isinstance(info, dict):
+        raise BencodeError("La section « info » du .torrent est invalide.")
+
+    name = _read_name(info)
+    size, file_count = _read_files(info)
+    piece_length, piece_count = _read_pieces(info, size)
+    announce_urls = _read_announce_urls(decoded)
+
+    private_value = info.get(b"private", 0)
+    if isinstance(private_value, bytes):
+        try:
+            private_value = int(private_value)
+        except ValueError:
+            private_value = 0
+    private = isinstance(private_value, int) and not isinstance(private_value, bool) and private_value == 1
+
+    start, end = spans["info"]
+    info_hash = hashlib.sha1(data[start:end]).hexdigest()
+
+    return TorrentMeta(
+        path=path,
+        name=name,
+        info_hash=info_hash,
+        size=size,
+        file_count=file_count,
+        private=private,
+        announce=announce_urls[0] if announce_urls else None,
+        announce_urls=announce_urls,
+        piece_length=piece_length,
+        piece_count=piece_count,
+    )
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+
+class TransportError(ConnectionError):
+    """Échec réseau sans réponse HTTP exploitable.
+
+    `ambiguous` vaut vrai quand la requête a pu partir en entier (délai dépassé
+    en attendant la réponse, connexion coupée pendant la lecture) : le serveur
+    a peut-être traité l'envoi.
+    """
+
+    def __init__(self, message: str, *, ambiguous: bool = False) -> None:
+        super().__init__(message)
+        self.ambiguous = ambiguous
+
+
+# Codes d'erreur de l'API, traduits pour l'utilisateur.
+ERROR_MESSAGES = {
+    "jeton_manquant": "jeton absent : renseignez « token » ou VELDRA_API_TOKEN",
+    "jeton_invalide": "jeton inconnu, expiré ou révoqué",
+    "portee_insuffisante": "ce jeton n'a pas la portée « upload » : créez un jeton avec cette portée",
+    "portee_manquante": "ce jeton n'a pas la portée « upload » : créez un jeton avec cette portée",
+    "scope_insuffisant": "ce jeton n'a pas la portée « upload » : créez un jeton avec cette portée",
+    "publication_interdite": "le compte n'a pas le droit de publier (permission torrent.upload)",
+    "envoi_api_desactive": "l'envoi par l'API n'est pas activé sur ce site (API_TORRENT_SUBMISSION)",
+    "trop_de_requetes": "trop de requêtes : le client ralentit",
+    "torrent_en_double": "ce torrent existe déjà sur le site",
+    "champs_invalides": "champs refusés par le site",
+    "envoi_invalide": "envoi refusé par le site",
+}
+
+
+def _error_payload(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, (bytes, str)):
+        text = payload.decode("utf-8", "replace") if isinstance(payload, bytes) else payload
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return {"raw": text[:300]}
+        return data if isinstance(data, dict) else {"raw": text[:300]}
+    return {}
+
+
+def explain_error(status: int, payload: Any) -> str:
+    """Message lisible pour une réponse d'erreur de l'API."""
+    data = _error_payload(payload)
+    code = str(data.get("error") or "")
+    parts: list[str] = []
+
+    if code:
+        parts.append(ERROR_MESSAGES.get(code, code))
+    elif status == 403:
+        parts.append("accès refusé (portée du jeton ou permission du compte)")
+
+    detail = data.get("message")
+    if detail:
+        parts.append(str(detail))
+
+    fields = data.get("fields")
+    if isinstance(fields, dict):
+        for name, errors in fields.items():
+            if isinstance(errors, list):
+                errors = " ; ".join(map(str, errors))
+            parts.append(f"{name} : {errors}")
+
+    if not parts and data.get("raw"):
+        parts.append(str(data["raw"])[:200])
+
+    return " — ".join(parts) or f"HTTP {status}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse toute redirection : urllib recopierait l'en-tête Authorization
+    vers la nouvelle adresse, y compris un autre hôte ou du http en clair."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _request(
+    method: str,
+    url: str,
+    token: str,
+    timeout: float,
+    *,
+    body: Optional[bytes] = None,
+    content_type: Optional[str] = None,
+) -> tuple[int, bytes]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = exc.read()
+        except (OSError, http.client.HTTPException):
+            payload = b""
+        if 300 <= exc.code < 400:
+            location = exc.headers.get("Location", "") if exc.headers else ""
+            raise TransportError(
+                f"redirection HTTP {exc.code} refusée ({location or 'sans adresse'}) : "
+                "vérifiez base_url (https, sans chemin superflu)"
+            ) from exc
+        return exc.code, payload
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            # Délai expiré à la connexion ou pendant l'envoi : la requête n'est
+            # pas arrivée entière, le serveur ne l'a pas traitée.
+            raise TransportError(f"délai dépassé ({timeout:g}s) avant la fin de l'envoi") from exc
+        raise TransportError(str(reason)) from exc
+    except (socket.timeout, TimeoutError) as exc:
+        # Le délai expire pendant la lecture de la réponse : l'envoi est parti.
+        raise TransportError(f"délai dépassé ({timeout:g}s) en attendant la réponse", ambiguous=True) from exc
+    except (http.client.HTTPException, ConnectionError, OSError) as exc:
+        raise TransportError(f"connexion interrompue : {exc}", ambiguous=True) from exc
+
+
+def api_get_json(config: Config, path: str) -> Any:
+    try:
+        status, payload = _request("GET", config.base_url + path, config.token, config.timeout_seconds)
+    except TransportError as exc:
+        raise SystemExit(f"GET {path} : {exc}") from exc
+    text = payload.decode("utf-8", "replace")
+
+    if status != 200:
+        raise SystemExit(f"GET {path} → HTTP {status} : {explain_error(status, text)}")
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Réponse JSON invalide pour {path} : {exc}") from exc
+
+
+def _multipart(
+    fields: Iterable[tuple[str, str]],
+    files: Iterable[tuple[str, str, bytes, str]],
+) -> tuple[str, bytes]:
+    boundary = "----VeldraUpload" + uuid.uuid4().hex
+    chunks: list[bytes] = []
+
+    for name, value in fields:
+        chunks.append(f"--{boundary}\r\n".encode())
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        chunks.append(str(value).encode("utf-8"))
+        chunks.append(b"\r\n")
+
+    for name, filename, content, ctype in files:
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        chunks.append(f"--{boundary}\r\n".encode())
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"; filename="{safe_name}"\r\n'.encode("utf-8")
+        )
+        chunks.append(f"Content-Type: {ctype}\r\n\r\n".encode())
+        chunks.append(content)
+        chunks.append(b"\r\n")
+
+    chunks.append(f"--{boundary}--\r\n".encode())
+
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+def upload_torrent(
+    config: Config,
+    meta: TorrentMeta,
+    title: str,
+    category_id: int,
+    description: str,
+    extra: dict[str, Any],
+    nfo_path: Optional[Path],
+    screenshot_paths: list[Path],
+) -> tuple[int, dict[str, Any]]:
+    fields: list[tuple[str, str]] = [
+        ("title", title),
+        ("category_id", str(category_id)),
+        ("description", description),
+    ]
+
+    for key in ("team_id", "tmdb_id", "imdb_id", "tvdb_id"):
+        value = extra.get(key)
+        if value not in (None, ""):
+            fields.append((key, str(value)))
+
+    for key in ("is_freeleech", "is_exclusive", "show_uploader"):
+        if extra.get(key):
+            fields.append((key, "1"))
+
+    attributes = extra.get("attributes") or []
+    if isinstance(attributes, str):
+        attributes = [a.strip() for a in attributes.split(",") if a.strip()]
+    for attribute in attributes:
+        fields.append(("attributes[]", str(attribute)))
+
+    files: list[tuple[str, str, bytes, str]] = [
+        ("torrent", meta.path.name, meta.path.read_bytes(), "application/x-bittorrent"),
+    ]
+
+    if nfo_path is not None and nfo_path.exists():
+        files.append(("nfo", nfo_path.name, nfo_path.read_bytes(), "text/plain"))
+
+    for screenshot in screenshot_paths:
+        if not screenshot.exists():
+            continue
+        guessed = mimetypes.guess_type(screenshot.name)[0] or "application/octet-stream"
+        files.append(("screenshots[]", screenshot.name, screenshot.read_bytes(), guessed))
+
+    content_type, body = _multipart(fields, files)
+    url = config.base_url + "/api/v1/torrents"
+
+    # Vrai dès qu'une tentative a pu être traitée par le serveur sans que l'on
+    # sache comment (5xx d'un proxy, délai dépassé en attendant la réponse) :
+    # un 409 qui suit est alors très probablement notre propre envoi.
+    uncertain = False
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            status, payload = _request(
+                "POST", url, config.token, config.timeout_seconds, body=body, content_type=content_type
+            )
+        except TransportError as exc:
+            uncertain = uncertain or exc.ambiguous
+            if attempt <= config.max_retries:
+                wait = min(30, 2 ** attempt)
+                print(f"      ↳ {exc}, nouvelle tentative dans {wait}s…")
+                time.sleep(wait)
+                continue
+            if uncertain:
+                raise TransportError(
+                    f"{exc} — l'envoi a peut-être abouti : vérifiez sur le site avant de relancer",
+                    ambiguous=True,
+                ) from exc
+            raise
+
+        text = payload.decode("utf-8", "replace")
+
+        try:
+            data = json.loads(text) if text else {}
+        except json.JSONDecodeError:
+            data = {"raw": text[:500]}
+        if not isinstance(data, dict):
+            data = {"raw": data}
+
+        if status in RETRYABLE_STATUS and attempt <= config.max_retries:
+            if status != 429:
+                uncertain = True
+            retry_after = 60 if status == 429 else min(30, 2 ** attempt)
+            print(f"      ↳ HTTP {status}, nouvelle tentative dans {retry_after}s…")
+            time.sleep(retry_after)
+            continue
+
+        if status in RETRYABLE_STATUS and status != 429:
+            uncertain = True
+        data["_uncertain"] = uncertain
+
+        return status, data
+
+
+# ---------------------------------------------------------------------------
+# Résolution des métadonnées
+# ---------------------------------------------------------------------------
+
+
+def _slug(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^a-z0-9]+", "-", text.lower())
+    return text.strip("-")
+
+
+def load_csv_overrides(path: Optional[Path]) -> dict[str, dict[str, str]]:
+    """Charge un CSV facultatif : surcharge titre/catégorie/description par fichier."""
+    if path is None:
+        return {}
+
+    if not path.exists():
+        raise SystemExit(f"CSV introuvable : {path}")
+
+    overrides: dict[str, dict[str, str]] = {}
+
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            if not isinstance(row, dict):
+                continue
+            cleaned = {str(k).strip(): (v or "").strip() for k, v in row.items() if k}
+            filename = cleaned.get("file") or cleaned.get("path") or cleaned.get("fichier") or ""
+            if not filename:
+                continue
+            # Un CSV préparé sous Windows peut utiliser des antislashs : on
+            # normalise avant de découper le chemin.
+            filename = filename.replace("\\", "/")
+            # Indexe par chemin relatif, nom de fichier et radical : le CSV peut
+            # désigner un fichier de l'une ou l'autre façon.
+            for key in {
+                filename,
+                Path(filename).as_posix(),
+                Path(filename).name,
+                Path(filename).stem,
+            }:
+                overrides[key] = cleaned
+
+    return overrides
+
+
+def find_override(relative: Path, overrides: dict[str, dict[str, str]]) -> Optional[dict[str, str]]:
+    for key in (relative.as_posix(), relative.name, relative.stem):
+        if key in overrides:
+            return overrides[key]
+    return None
+
+
+
+
+# ---------------------------------------------------------------------------
+# Catalogue : catégories et attributs publiés par le site
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AttributeGroup:
+    """Groupe d'attributs d'une catégorie (par exemple « Qualité »)."""
+
+    id: Optional[int]
+    slug: str
+    name: str
+    required: bool = False
+    multiple: bool = True
+    # Valeurs connues : id → (slug, nom). Vide si le site ne les publie pas.
+    values: dict[int, tuple[str, str]] = field(default_factory=dict)
+
+    @property
+    def label(self) -> str:
+        return self.name or self.slug or (str(self.id) if self.id is not None else "?")
+
+
+@dataclass
+class Category:
+    id: int
+    slug: str
+    name: str
+    parent: Optional[int] = None
+    groups: list[AttributeGroup] = field(default_factory=list)
+
+    @property
+    def required_groups(self) -> list[AttributeGroup]:
+        return [group for group in self.groups if group.required]
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _parse_group(raw: Any, *, required: Optional[bool] = None) -> Optional[AttributeGroup]:
+    if not isinstance(raw, dict):
+        return None
+
+    group = AttributeGroup(
+        id=_int_or_none(raw.get("id")),
+        slug=_slug(str(raw.get("slug") or raw.get("name") or "")),
+        name=str(raw.get("name") or raw.get("slug") or ""),
+        required=bool(raw.get("required", raw.get("is_required", False))) if required is None else required,
+        multiple=bool(raw.get("multiple", raw.get("is_multiple", True))),
+    )
+
+    for value in raw.get("values") or raw.get("options") or []:
+        if not isinstance(value, dict):
+            continue
+        value_id = _int_or_none(value.get("id"))
+        if value_id is None:
+            continue
+        group.values[value_id] = (
+            _slug(str(value.get("slug") or value.get("name") or "")),
+            str(value.get("name") or value.get("slug") or value_id),
+        )
+
+    if group.id is None and not group.slug:
+        return None
+    return group
+
+
+def _parse_category(raw: Any) -> Optional[Category]:
+    """Lit une catégorie de /api/v1/categories, quel que soit le format exact.
+
+    Formats acceptés pour les attributs :
+      - `attributes` : liste de groupes portant `required` / `is_required` ;
+      - `required_attributes` : liste de groupes, tous obligatoires.
+    Chaque groupe peut lister ses valeurs dans `values` ou `options`.
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    category_id = _int_or_none(raw.get("id"))
+    if category_id is None:
+        return None
+
+    category = Category(
+        id=category_id,
+        slug=_slug(str(raw.get("slug") or "")),
+        name=str(raw.get("name") or raw.get("slug") or category_id),
+        parent=_int_or_none(raw.get("parent")),
+    )
+
+    seen: dict[str, AttributeGroup] = {}
+
+    def add(group: Optional[AttributeGroup]) -> None:
+        if group is None:
+            return
+        key = f"id:{group.id}" if group.id is not None else f"slug:{group.slug}"
+        if key in seen:
+            existing = seen[key]
+            existing.required = existing.required or group.required
+            existing.values.update(group.values)
+            return
+        seen[key] = group
+        category.groups.append(group)
+
+    for source in ("attributes", "attribute_groups"):
+        for raw_group in raw.get(source) or []:
+            add(_parse_group(raw_group))
+
+    for raw_group in raw.get("required_attributes") or []:
+        if isinstance(raw_group, dict):
+            add(_parse_group(raw_group, required=True))
+        elif _int_or_none(raw_group) is not None:
+            add(AttributeGroup(id=_int_or_none(raw_group), slug="", name="", required=True))
+
+    return category
+
+
+@dataclass
+class Catalog:
+    categories: dict[int, Category] = field(default_factory=dict)
+    by_slug: dict[str, int] = field(default_factory=dict)
+    by_name: dict[str, int] = field(default_factory=dict)
+    # Vrai quand le site publie les attributs des catégories (nouveau format).
+    has_attribute_info: bool = False
+    offline: bool = False
+
+    @classmethod
+    def from_api(cls, items: Any) -> "Catalog":
+        catalog = cls()
+        if not isinstance(items, list):
+            return catalog
+        for raw in items:
+            category = _parse_category(raw)
+            if category is None:
+                continue
+            catalog.add(category)
+            if isinstance(raw, dict) and any(
+                key in raw for key in ("attributes", "attribute_groups", "required_attributes")
+            ):
+                catalog.has_attribute_info = True
+        return catalog
+
+    @classmethod
+    def offline_catalog(cls) -> "Catalog":
+        catalog = cls(offline=True)
+        for slug, category_id in OFFLINE_CATEGORY_IDS.items():
+            catalog.add(Category(id=category_id, slug=slug, name=slug))
+        return catalog
+
+    def add(self, category: Category) -> None:
+        self.categories[category.id] = category
+        if category.slug:
+            self.by_slug[category.slug] = category.id
+        if category.name:
+            self.by_name[category.name.lower()] = category.id
+
+    def lookup(self, value: str) -> Optional[int]:
+        value = str(value).strip()
+        if not value:
+            return None
+        if value.isdigit():
+            return int(value)
+        return self.by_slug.get(_slug(value)) or self.by_name.get(value.lower())
+
+    def slug_for(self, category_id: int) -> str:
+        category = self.categories.get(category_id)
+        return category.slug if category and category.slug else str(category_id)
+
+
+def resolve_category_id(
+    config: Config,
+    override: Optional[dict[str, str]],
+    cli_category: Optional[str],
+    title: str,
+    catalog: Catalog,
+) -> int:
+    if cli_category:
+        found = catalog.lookup(cli_category)
+        if found is None:
+            raise ValueError(f"catégorie inconnue : {cli_category}")
+        return found
+
+    if override:
+        for key in ("category", "category_id", "categorie", "catégorie"):
+            if override.get(key):
+                found = catalog.lookup(override[key])
+                if found is None:
+                    raise ValueError(f"catégorie inconnue : {override[key]}")
+                return found
+
+    for rule in config.category_rules:
+        try:
+            if re.search(rule["pattern"], title):
+                found = catalog.lookup(rule["category"])
+                if found is not None:
+                    return found
+        except re.error:
+            continue
+
+    if config.default_category:
+        found = catalog.lookup(str(config.default_category))
+        if found is not None:
+            return found
+
+    raise ValueError("aucune catégorie résolue (utilisez --category ou default_category)")
+
+
+def _split_list(value: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[,;|]", value) if part.strip()]
+
+
+def resolve_attributes(
+    config: Config,
+    override: Optional[dict[str, str]],
+    title: str,
+    category_id: int,
+    catalog: Catalog,
+) -> tuple[list[int], list[str]]:
+    """Résout les attributs d'un envoi et vérifie les attributs obligatoires.
+
+    Sources, cumulées : colonne `attributes` du CSV, puis `attribute_rules` de la
+    configuration. Chaque élément est un identifiant de valeur (`12`), un couple
+    `groupe:valeur` (`qualite:1080p`) ou un nom de valeur seul s'il n'est pas
+    ambigu dans la catégorie.
+
+    Retourne (identifiants, libellés). Lève ValueError si un attribut est
+    inconnu ou si un attribut obligatoire manque.
+    """
+    tokens: list[str] = []
+    if override:
+        for key in ("attributes", "attributs"):
+            if override.get(key):
+                tokens.extend(_split_list(override[key]))
+    for rule in config.attribute_rules:
+        try:
+            if re.search(rule["pattern"], title):
+                tokens.append(rule["attribute"].strip())
+        except re.error:
+            continue
+
+    category = catalog.categories.get(category_id)
+    groups = category.groups if category else []
+
+    ids: list[int] = []
+    labels: list[str] = []
+    chosen_by_group: dict[int, list[int]] = {}
+
+    def group_of(value_id: int) -> Optional[AttributeGroup]:
+        for group in groups:
+            if value_id in group.values:
+                return group
+        return None
+
+    for token in tokens:
+        value_id: Optional[int] = None
+
+        if token.isdigit():
+            value_id = int(token)
+        elif not catalog.has_attribute_info:
+            if catalog.offline:
+                labels.append(f"{token} (non vérifié hors-ligne)")
+                continue
+            raise ValueError(
+                f"attribut « {token} » : ce site ne publie pas encore les attributs, "
+                "indiquez leur identifiant numérique"
+            )
+        else:
+            if ":" in token:
+                group_key, value_key = (part.strip() for part in token.split(":", 1))
+                candidates = [g for g in groups if g.slug == _slug(group_key) or g.name.lower() == group_key.lower()]
+            else:
+                value_key = token
+                candidates = list(groups)
+            matches = [
+                vid
+                for group in candidates
+                for vid, (slug, name) in group.values.items()
+                if slug == _slug(value_key) or name.lower() == value_key.lower()
+            ]
+            if not matches:
+                raise ValueError(f"attribut inconnu pour cette catégorie : {token}")
+            if len(matches) > 1:
+                raise ValueError(f"attribut ambigu : {token} (précisez groupe:valeur)")
+            value_id = matches[0]
+
+        if value_id in ids:
+            continue
+        ids.append(value_id)
+        group = group_of(value_id)
+        if group is not None and group.id is not None:
+            chosen_by_group.setdefault(group.id, []).append(value_id)
+            labels.append(f"{group.label} : {group.values[value_id][1]}")
+        else:
+            labels.append(f"#{value_id}")
+
+    for group in groups:
+        if group.id is not None and not group.multiple and len(chosen_by_group.get(group.id, [])) > 1:
+            raise ValueError(f"un seul choix possible pour l'attribut « {group.label} »")
+
+    missing: list[str] = []
+    for group in groups:
+        if not group.required:
+            continue
+        if group.values:
+            if not any(vid in group.values for vid in ids):
+                missing.append(group.label)
+        elif not ids:
+            # Valeurs non publiées : on ne peut vérifier que la présence d'au
+            # moins un attribut ; le serveur fera le contrôle exact.
+            missing.append(group.label)
+    if missing:
+        raise ValueError(
+            "attribut obligatoire manquant : " + ", ".join(missing)
+            + " (colonne « attributes » du CSV ou attribute_rules)"
+        )
+
+    return ids, labels
+
+
+def build_description(
+    config: Config,
+    override: Optional[dict[str, str]],
+    title: str,
+    meta: TorrentMeta,
+) -> str:
+    """Construit la description et vérifie la longueur exigée par le site.
+
+    Lève ValueError si la description retenue est trop courte ou trop longue :
+    une description du CSV trop courte n'est jamais remplacée en silence.
+    """
+    source = "gabarit"
+    text = ""
+
+    if override:
+        for key in ("description", "desc"):
+            if override.get(key, "").strip():
+                text = override[key].strip()
+                source = "CSV"
+                break
+
+    if not text:
+        sidecar = meta.path.with_suffix(".txt")
+        if sidecar.exists():
+            candidate = sidecar.read_text(encoding="utf-8", errors="replace").strip()
+            if len(candidate) >= DESCRIPTION_MIN_LENGTH:
+                text = candidate
+                source = f"fichier {sidecar.name}"
+
+    if not text:
+        try:
+            text = config.description_template.format(
+                title=title,
+                size=human_size(meta.size),
+                files=meta.file_count,
+                filename=meta.path.name,
+            ).strip()
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ValueError(f"description_template invalide : {exc}") from exc
+
+    if len(text) < DESCRIPTION_MIN_LENGTH:
+        raise ValueError(
+            f"description trop courte ({source}) : {len(text)} caractère(s), "
+            f"{DESCRIPTION_MIN_LENGTH} minimum"
+        )
+    if len(text) > DESCRIPTION_MAX_LENGTH:
+        raise ValueError(
+            f"description trop longue ({source}) : {len(text)} caractères, "
+            f"{DESCRIPTION_MAX_LENGTH} maximum"
+        )
+
+    return text
+
+
+# Un dossier peut contenir des milliers de .torrent : relire le répertoire
+# pour chaque fichier serait coûteux. On le met en cache pour la durée du lot.
+_DIR_LISTING_CACHE: dict[Path, tuple[Path, ...]] = {}
+
+
+def find_screenshots(config: Config, meta: TorrentMeta) -> list[Path]:
+    """Captures associées à ce torrent exact.
+
+    Sont retenues `Radical.jpg` et les variantes numérotées `Radical-1.png`,
+    `Radical_2.webp`, `Radical 3.jpg`, `Radical.4.gif`. Une image d'un autre
+    torrent dont le nom commence pareil (`Radical.Extended.jpg`) est exclue.
+    """
+    base = meta.path.stem
+    parent = meta.path.parent
+    pattern = re.compile(re.escape(base) + r"(?:[-_. ]\(?\d{1,3}\)?)?", re.IGNORECASE)
+
+    if parent not in _DIR_LISTING_CACHE:
+        _DIR_LISTING_CACHE[parent] = tuple(p for p in parent.iterdir() if p.is_file())
+
+    candidates: list[Path] = []
+    for candidate in _DIR_LISTING_CACHE[parent]:
+        if candidate == meta.path:
+            continue
+        if candidate.suffix.lower() not in config.screenshot_extensions:
+            continue
+        if pattern.fullmatch(candidate.stem):
+            candidates.append(candidate)
+
+    def order(path: Path) -> tuple[int, str]:
+        digits = re.findall(r"\d+", path.stem[len(base):])
+        return (int(digits[-1]) if digits else -1, path.name)
+
+    candidates.sort(key=order)
+    return candidates[: max(0, int(config.max_screenshots))]
+
+
+def find_nfo(meta: TorrentMeta) -> Optional[Path]:
+    candidate = meta.path.with_suffix(".nfo")
+    return candidate if candidate.exists() else None
+
+
+@dataclass
+class PreviewItem:
+    """Résultat de l'analyse locale d'un .torrent, avant tout envoi."""
+
+    path: Path
+    meta: Optional[TorrentMeta] = None
+    title: str = ""
+    category_slug: str = ""
+    category_id: Optional[int] = None
+    description: str = ""
+    nfo: Optional[Path] = None
+    screenshots: list[Path] = field(default_factory=list)
+    attribute_ids: list[int] = field(default_factory=list)
+    attribute_labels: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
+    error: Optional[str] = None
+    invalid_format: bool = False
+
+
+def build_preview(
+    config: Config,
+    torrent_path: Path,
+    relative: Path,
+    overrides: dict[str, dict[str, str]],
+    forced_category: Optional[str],
+    catalog: Catalog,
+) -> PreviewItem:
+    """Analyse un .torrent et résout titre, catégorie, description et annexes.
+
+    Ne fait aucune requête réseau : c'est la brique commune au dry-run, au
+    mode hors-ligne, à l'envoi réel et à l'interface graphique.
+    """
+    item = PreviewItem(path=torrent_path)
+
+    try:
+        item.meta = read_torrent(torrent_path)
+    except BencodeError as exc:
+        item.error = f"format torrent invalide : {exc}"
+        item.invalid_format = True
+        return item
+    except OSError as exc:
+        item.error = f"lecture impossible : {exc}"
+        return item
+
+    meta = item.meta
+    override = find_override(relative, overrides)
+
+    # Titre : CSV > nom interne du torrent > nom de fichier. Le serveur borne
+    # le titre à 255 caractères.
+    title = ""
+    if override:
+        title = override.get("title") or override.get("titre") or ""
+    item.title = (title.strip() or meta.name or torrent_path.stem)[:255]
+
+    try:
+        item.nfo = find_nfo(meta)
+        item.screenshots = find_screenshots(config, meta)
+    except OSError as exc:
+        item.error = f"lecture impossible : {exc}"
+        return item
+
+    extra: dict[str, Any] = {
+        "team_id": config.team_id,
+        "is_freeleech": config.is_freeleech,
+        "is_exclusive": config.is_exclusive,
+        "show_uploader": config.show_uploader,
+    }
+    if override:
+        for key in ("team_id", "tmdb_id", "imdb_id", "tvdb_id"):
+            if override.get(key):
+                extra[key] = override[key]
+        for key in ("is_freeleech", "is_exclusive", "show_uploader"):
+            if override.get(key):
+                extra[key] = override[key].lower() in ("1", "true", "oui", "yes", "on")
+    item.extra = extra
+
+    try:
+        item.description = build_description(config, override, item.title, meta)
+    except (ValueError, OSError) as exc:
+        item.error = str(exc)
+        return item
+
+    try:
+        item.category_id = resolve_category_id(
+            config, override, forced_category, item.title, catalog
+        )
+    except ValueError as exc:
+        item.error = str(exc)
+        return item
+
+    item.category_slug = catalog.slug_for(item.category_id)
+
+    try:
+        item.attribute_ids, item.attribute_labels = resolve_attributes(
+            config, override, item.title, item.category_id, catalog
+        )
+    except ValueError as exc:
+        item.error = str(exc)
+        return item
+
+    item.extra["attributes"] = item.attribute_ids
+    return item
+
+
+# ---------------------------------------------------------------------------
+# État local (reprise)
+# ---------------------------------------------------------------------------
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"version": STATE_VERSION, "uploads": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise SystemExit(
+            f"État de reprise illisible ({path}) : {exc}\n"
+            "Corrigez ou déplacez ce fichier : sans lui, des torrents déjà publiés "
+            "seraient renvoyés."
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("uploads"), dict):
+        raise SystemExit(f"État de reprise invalide ({path}) : clé « uploads » absente.")
+    return data
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    """Écrit l'état de façon atomique : fichier temporaire, fsync, rename.
+
+    Une coupure en plein milieu laisse l'ancien état intact plutôt qu'un JSON
+    tronqué qui ferait tout renvoyer.
+    """
+    path = Path(path)
+    directory = path.parent if str(path.parent) else Path(".")
+    payload = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    if hasattr(os, "O_DIRECTORY"):
+        try:
+            dir_fd = os.open(directory, os.O_DIRECTORY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
+
+
+# ---------------------------------------------------------------------------
+# Rapport CSV, écrit au fil de l'eau
+# ---------------------------------------------------------------------------
+
+REPORT_FIELDS = ["file", "info_hash", "title", "category", "status", "http_status", "id", "message"]
+
+
+class Report:
+    """Rapport CSV écrit ligne par ligne et vidé sur disque à chaque ligne.
+
+    Une interruption (Ctrl+C, plantage, coupure) laisse donc un rapport
+    complet jusqu'au dernier fichier traité.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.rows = 0
+        self._handle = None
+        self._writer: Optional[csv.DictWriter] = None
+
+    def add(self, **row: Any) -> None:
+        if self._writer is None:
+            self._handle = self.path.open("w", encoding="utf-8", newline="")
+            self._writer = csv.DictWriter(self._handle, fieldnames=REPORT_FIELDS)
+            self._writer.writeheader()
+        self._writer.writerow({key: str(row.get(key, "") or "") for key in REPORT_FIELDS})
+        assert self._handle is not None
+        self._handle.flush()
+        self.rows += 1
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+
+# ---------------------------------------------------------------------------
+# Programme principal
+# ---------------------------------------------------------------------------
+
+
+def discover_torrents(directory: Path, recursive: bool) -> list[Path]:
+    pattern = "**/*.torrent" if recursive else "*.torrent"
+    return sorted(p for p in directory.glob(pattern) if p.is_file())
+
+
+def fetch_catalog(config: Config) -> Catalog:
+    data = api_get_json(config, "/api/v1/categories")
+    items = data.get("items", []) if isinstance(data, dict) else []
+    catalog = Catalog.from_api(items)
+    if not catalog.categories:
+        if items:
+            raise SystemExit(
+                "Le site ne publie pas l'identifiant des catégories dans /api/v1/categories.\n"
+                "Mettez le site à jour, ou indiquez des identifiants numériques "
+                "(--category 3, colonne category du CSV)."
+            )
+        raise SystemExit("Aucune catégorie reçue du site : vérifiez l'URL et le jeton.")
+    return catalog
+
+
+def print_catalog(catalog: Catalog) -> None:
+    print(f"{len(catalog.categories)} catégories :\n")
+    print(f"{'slug':<24} {'id':>5}  nom")
+    print("-" * 60)
+    for category in catalog.categories.values():
+        print(f"{category.slug:<24} {category.id:>5}  {category.name}")
+        for group in category.groups:
+            flag = "obligatoire" if group.required else "facultatif"
+            choice = "plusieurs choix" if group.multiple else "un seul choix"
+            print(f"{'':<31}↳ {group.label} [{group.slug}] — {flag}, {choice}")
+            if group.values:
+                values = ", ".join(f"{slug or name} ({vid})" for vid, (slug, name) in group.values.items())
+                print(f"{'':<34}{values}")
+    if not catalog.has_attribute_info:
+        print("\n(Ce site ne publie pas les attributs des catégories.)")
+
+
+def confirm_upload(count: int, base_url: str) -> bool:
+    """Demande une confirmation explicite avant un envoi réel."""
+    if not sys.stdin or not sys.stdin.isatty():
+        print(
+            "Envoi réel refusé : aucune confirmation possible (entrée non interactive).\n"
+            "Ajoutez --oui pour confirmer d'avance.",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        f"\n{count} torrent(s) prêt(s) à être PUBLIÉS sur {base_url}.\n"
+        "Tapez « oui » pour lancer l'envoi, autre chose pour annuler : ",
+        end="",
+        flush=True,
+    )
+    try:
+        answer = input()
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("oui", "o", "yes", "y")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="veldra-upload",
+        description=(
+            "Upload en masse de fichiers .torrent vers Veldra (API v1).\n\n"
+            "Par défaut, rien n'est envoyé : le client affiche ce qu'il publierait.\n"
+            "Ajoutez --envoyer pour publier (une confirmation est demandée)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--dir", type=Path, help="Dossier contenant les .torrent.")
+    parser.add_argument("--file", type=Path, action="append", default=[], help="Fichier .torrent précis (répétable).")
+    parser.add_argument("--config", type=Path, default=Path("config.json"), help="Configuration JSON.")
+    parser.add_argument("--csv", type=Path, help="CSV de surcharge (titre, catégorie, description…).")
+    parser.add_argument("--state", type=Path, default=Path("state.json"), help="État de reprise.")
+    parser.add_argument("--report", type=Path, help="Rapport CSV (défaut : upload-report-<date>.csv).")
+    parser.add_argument("--category", help="Force la catégorie (slug ou id) pour tout l'import.")
+    visibility_group = parser.add_mutually_exclusive_group()
+    visibility_group.add_argument(
+        "--visibility",
+        choices=VISIBILITIES,
+        help="Filtre : all (tous), private (privés) ou public (publics).",
+    )
+    visibility_group.add_argument(
+        "--private-only", action="store_true", help="Raccourci pour --visibility private."
+    )
+    visibility_group.add_argument(
+        "--public-only", action="store_true", help="Raccourci pour --visibility public."
+    )
+    parser.add_argument("--delay", type=float, help="Délai entre deux envois (secondes).")
+    parser.add_argument("--timeout", type=float, help="Délai d'attente d'une réponse (secondes).")
+    parser.add_argument("--limit", type=int, help="N'inspecter que les N premiers fichiers.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--envoyer", "--send", dest="send", action="store_true",
+        help="Publie réellement (sinon : simulation). Demande une confirmation.",
+    )
+    mode.add_argument(
+        "--dry-run", action="store_true",
+        help="Simulation explicite (comportement par défaut).",
+    )
+    parser.add_argument(
+        "--oui", "--yes", dest="yes", action="store_true",
+        help="Avec --envoyer : confirme d'avance (scripts, tâches planifiées).",
+    )
+    parser.add_argument("--force", action="store_true", help="Réenvoyer même si déjà dans l'état.")
+    parser.add_argument("--no-recursive", action="store_true", help="Ne pas descendre dans les sous-dossiers.")
+    parser.add_argument("--list-categories", action="store_true", help="Liste les catégories et attributs du site.")
+    parser.add_argument("--offline", action="store_true", help="Aucun appel réseau : catégories locales.")
+    parser.add_argument("--demo", action="store_true", help="Démo : équivaut à --offline.")
+    parser.add_argument("--gui", action="store_true", help="Ouvre l'interface graphique (Tkinter).")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Affiche le détail des réponses.")
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    configure_stdout()
+
+    if args.gui:
+        # Import paresseux : la ligne de commande ne dépend pas de Tkinter.
+        from veldra_upload_gui import launch_gui
+
+        gui_visibility: Optional[str] = args.visibility
+        if args.private_only:
+            gui_visibility = "private"
+        elif args.public_only:
+            gui_visibility = "public"
+        launch_gui(
+            initial_dir=args.dir,
+            limit=args.limit,
+            visibility=gui_visibility,
+        )
+        return 0
+
+    if args.demo:
+        args.offline = True
+
+    # Simulation par défaut : seul --envoyer publie, et jamais hors-ligne.
+    if args.offline and args.send:
+        print("--offline et --envoyer sont incompatibles : rien ne peut être publié hors-ligne.", file=sys.stderr)
+        return 2
+    dry_run = not args.send
+
+    config = load_config(args.config)
+
+    if args.private_only:
+        args.visibility = "private"
+    elif args.public_only:
+        args.visibility = "public"
+    elif args.visibility is None:
+        args.visibility = config.visibility
+
+    args.visibility = normalize_visibility(args.visibility)
+    config.visibility = args.visibility
+
+    if args.timeout is not None:
+        config.timeout_seconds = max(1.0, args.timeout)
+
+    if not config.token and not args.offline:
+        print(
+            "Jeton manquant.\n"
+            "Créez un jeton avec la portée « upload » dans Réglages → Accès et API,\n"
+            "puis renseignez « token » dans config.json ou exportez VELDRA_API_TOKEN=atlas_…\n"
+            "Pour une démonstration sans réseau : ajoutez --demo.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.list_categories:
+        print_catalog(Catalog.offline_catalog() if args.offline else fetch_catalog(config))
+        return 0
+
+    if args.delay is not None:
+        config.delay_seconds = max(0.0, args.delay)
+    config.recursive = not args.no_recursive
+
+    torrents: list[Path] = list(args.file)
+
+    if args.dir:
+        if not args.dir.is_dir():
+            print(f"Dossier introuvable : {args.dir}", file=sys.stderr)
+            return 2
+        torrents.extend(discover_torrents(args.dir, config.recursive))
+
+    # Déduplique en conservant l'ordre.
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for torrent in torrents:
+        resolved = str(torrent.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(torrent)
+
+    if args.limit is not None:
+        unique = unique[: max(0, args.limit)]
+
+    if not unique:
+        print("Aucun fichier .torrent à traiter.", file=sys.stderr)
+        return 2
+
+    overrides = load_csv_overrides(args.csv)
+    state = load_state(args.state)
+    uploads: dict[str, Any] = state["uploads"]
+
+    # Catégories et attributs : une seule lecture (ou la table locale hors-ligne).
+    catalog = Catalog.offline_catalog() if args.offline else fetch_catalog(config)
+
+    # Analyse locale complète avant le moindre envoi.
+    items: list[PreviewItem] = []
+    for torrent_path in unique:
+        relative = (
+            torrent_path.relative_to(args.dir)
+            if args.dir and torrent_path.is_relative_to(args.dir)
+            else torrent_path
+        )
+        items.append(build_preview(config, torrent_path, relative, overrides, args.category, catalog))
+
+    to_send = sum(
+        1
+        for item in items
+        if item.meta is not None
+        and item.error is None
+        and matches_visibility(item.meta, args.visibility)
+        and (args.force or item.meta.info_hash not in uploads)
+    )
+
+    print(f"Cible      : {config.base_url}")
+    print(f"Fichiers   : {len(unique)}")
+    print(f"Délai      : {config.delay_seconds}s entre deux envois")
+    print(f"Mode       : {'SIMULATION (aucun envoi)' if dry_run else 'ENVOI RÉEL'}")
+    print(f"Filtre     : {VISIBILITY_LABELS[args.visibility]}")
+    print("-" * 70)
+
+    if not dry_run and to_send and not args.yes:
+        if not confirm_upload(to_send, config.base_url):
+            print("Annulé : rien n'a été envoyé.")
+            return 3
+
+    report_path = args.report or Path(f"upload-report-{datetime.now():%Y%m%d-%H%M%S}.csv")
+    report = Report(report_path)
+
+    counters = {
+        "sent": 0,
+        "pending": 0,
+        "probable": 0,
+        "duplicate": 0,
+        "failed": 0,
+        "invalid": 0,
+        "filtered": 0,
+        "skipped": 0,
+        "dry": 0,
+    }
+
+    interrupted = False
+    try:
+        for index, item in enumerate(items, start=1):
+            _process_item(
+                index, len(items), item, args, config, dry_run, uploads, state, report, counters
+            )
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nInterrompu : le rapport contient les fichiers déjà traités.", file=sys.stderr)
+    finally:
+        report.close()
+
+    if report.rows:
+        print(f"\nRapport écrit : {report_path}")
+
+    print("\nRésumé")
+    print("-" * 70)
+    print(f"  mises en ligne immédiates : {counters['sent']}")
+    print(f"  en attente de validation  : {counters['pending']}")
+    print(f"  probablement publiés      : {counters['probable']}  (doublon après erreur serveur)")
+    print(f"  doublons                  : {counters['duplicate']}")
+    print(f"  filtrés (public/privé)    : {counters['filtered']}")
+    print(f"  format torrent invalide   : {counters['invalid']}")
+    print(f"  ignorés                   : {counters['skipped']}")
+    print(f"  simulation                : {counters['dry']}")
+    print(f"  échecs                    : {counters['failed']}")
+    if dry_run and counters["dry"]:
+        print("\nSimulation : rien n'a été envoyé. Relancez avec --envoyer pour publier.")
+
+    if interrupted:
+        return 130
+    return 0 if counters["failed"] == 0 and counters["invalid"] == 0 else 1
+
+
+def _process_item(
+    index: int,
+    total: int,
+    item: PreviewItem,
+    args: argparse.Namespace,
+    config: Config,
+    dry_run: bool,
+    uploads: dict[str, Any],
+    state: dict[str, Any],
+    report: Report,
+    counters: dict[str, int],
+) -> None:
+    torrent_path = item.path
+    print(f"[{index}/{total}] {torrent_path.name}")
+    meta = item.meta
+
+    if item.invalid_format:
+        print(f"      ⚠ {item.error}")
+        counters["invalid"] += 1
+        report.add(file=torrent_path, status="invalid", message=item.error)
+        return
+
+    if meta is None:
+        print(f"      ✗ {item.error}")
+        counters["failed"] += 1
+        report.add(file=torrent_path, status="failed", message=item.error)
+        return
+
+    if not matches_visibility(meta, args.visibility):
+        print(f"      ↷ ignoré par le filtre ({meta.kind})")
+        counters["filtered"] += 1
+        report.add(file=torrent_path, info_hash=meta.info_hash, title=meta.name,
+                   status="filtered", message=f"filtré : torrent {meta.kind}")
+        return
+
+    if item.error:
+        print(f"      ✗ {item.error}")
+        counters["skipped"] += 1
+        report.add(file=torrent_path, info_hash=meta.info_hash, title=item.title,
+                   category=item.category_slug, status="skipped", message=item.error)
+        return
+
+    assert item.category_id is not None
+    title = item.title
+
+    print(f"      titre      : {title}")
+    print(f"      catégorie  : {item.category_slug} (id {item.category_id})")
+    print(f"      taille     : {human_size(meta.size)} — {meta.file_count} fichier(s)")
+    print(f"      pièces     : {meta.piece_count} × {human_size(meta.piece_length)}")
+    print(f"      info_hash  : {meta.info_hash}")
+    print(f"      type       : {meta.kind}")
+    if item.attribute_labels:
+        print(f"      attributs  : {', '.join(item.attribute_labels)}")
+    if item.nfo:
+        print(f"      nfo        : {item.nfo.name}")
+    if item.screenshots:
+        print(f"      captures   : {', '.join(s.name for s in item.screenshots)}")
+
+    if not args.force and meta.info_hash in uploads:
+        previous = uploads[meta.info_hash]
+        print(f"      ↷ déjà traité (id {previous.get('id') or '?'}, {previous.get('status')}) — ignoré")
+        counters["skipped"] += 1
+        report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
+                   category=item.category_slug, status="skipped",
+                   id=previous.get("id", ""), message="déjà dans l'état")
+        return
+
+    if dry_run:
+        counters["dry"] += 1
+        report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
+                   category=item.category_slug, status="dry-run",
+                   message=item.description[:120].replace("\n", " "))
+        return
+
+    def remember(status: str, torrent_id: Any = "") -> None:
+        uploads[meta.info_hash] = {
+            "id": torrent_id,
+            "status": status,
+            "title": title,
+            "file": str(torrent_path),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        save_state(args.state, state)
+
+    try:
+        status, response = upload_torrent(
+            config, meta, title, item.category_id, item.description, item.extra,
+            item.nfo, item.screenshots,
+        )
+    except TransportError as exc:
+        print(f"      ✗ {exc}")
+        counters["failed"] += 1
+        if exc.ambiguous:
+            # Peut-être publié : on le note pour ne pas le renvoyer en aveugle.
+            remember("uncertain")
+        report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
+                   category=item.category_slug,
+                   status="uncertain" if exc.ambiguous else "failed", message=str(exc))
+        _pause(config)
+        return
+    except OSError as exc:
+        print(f"      ✗ lecture impossible : {exc}")
+        counters["failed"] += 1
+        report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
+                   category=item.category_slug, status="failed", message=str(exc))
+        return
+
+    uncertain = bool(response.pop("_uncertain", False))
+    message = explain_error(status, response) if status >= 400 else ""
+
+    if status == 201:
+        torrent_id = response.get("id", "")
+        state_status = str(response.get("status", "")) or "active"
+        warnings = response.get("warnings") or []
+        remember(state_status, torrent_id)
+        if state_status == "pending":
+            counters["pending"] += 1
+            label = f"en attente de validation (id {torrent_id})"
+        else:
+            counters["sent"] += 1
+            label = f"en ligne (id {torrent_id})"
+        suffix = f" — avertissements : {', '.join(map(str, warnings))}" if warnings else ""
+        print(f"      ✓ {label}{suffix}")
+        report_status = state_status
+        message = ", ".join(map(str, warnings))
+    elif status == 409 and uncertain:
+        # Une tentative précédente a reçu une erreur serveur ou n'a pas eu de
+        # réponse : le serveur l'a très probablement enregistrée, et c'est notre
+        # propre envoi qu'il signale en doublon. Ce n'est pas un doublon préexistant.
+        counters["probable"] += 1
+        print("      ✓? probablement publié : doublon signalé après une erreur serveur — vérifiez sur le site")
+        remember("probable")
+        report_status = "probable"
+        message = "doublon après erreur serveur : probablement publié par cet envoi"
+    elif status == 409:
+        counters["duplicate"] += 1
+        print("      = doublon : ce torrent existe déjà (info_hash identique)")
+        remember("duplicate")
+        report_status = "duplicate"
+    else:
+        counters["failed"] += 1
+        if uncertain and status in RETRYABLE_STATUS:
+            message += " — l'envoi a peut-être abouti : vérifiez sur le site"
+            remember("uncertain")
+            report_status = "uncertain"
+        else:
+            report_status = "failed"
+        print(f"      ✗ HTTP {status} — {message[:300]}")
+        if args.verbose and response:
+            print(f"        {json.dumps(response, ensure_ascii=False)[:800]}")
+
+    report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
+               category=item.category_slug, status=report_status, http_status=status,
+               id=response.get("id", ""), message=message[:300])
+
+    _pause(config)
+
+
+def _pause(config: Config) -> None:
+    if config.delay_seconds > 0:
+        time.sleep(config.delay_seconds)
+
+
+def entrypoint() -> None:
+    """Point d'entrée des exécutables : sans argument, ouvre l'interface."""
+    argv = sys.argv[1:]
+    if not argv and getattr(sys, "frozen", False):
+        argv = ["--gui"]
+    try:
+        sys.exit(main(argv))
+    except KeyboardInterrupt:
+        print("\nInterrompu.", file=sys.stderr)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    entrypoint()

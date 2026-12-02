@@ -1,0 +1,391 @@
+# Veldra Upload
+
+Client d'upload en masse pour [Veldra](https://veldra.cc) : il publie un dossier
+entier de fichiers `.torrent` par l'API officielle du site, avec titre,
+catégorie, attributs, description, NFO et captures.
+
+- **Windows et Linux** : exécutables prêts à l'emploi dans les
+  [Releases](../../releases), sans rien installer.
+- **Prudent par défaut** : sans option, le client **simule** et n'envoie rien.
+  La publication demande `--envoyer` puis une confirmation.
+- **Interface graphique** de prévisualisation (hors-ligne) et **ligne de
+  commande** pour l'import réel.
+- **Reprise** : un import interrompu reprend là où il s'était arrêté, sans
+  publier deux fois.
+- Python 3.9+ et sa bibliothèque standard uniquement, aucune dépendance.
+
+---
+
+## Sommaire
+
+1. [Télécharger](#1-télécharger)
+2. [Préparer le site et le jeton](#2-préparer-le-site-et-le-jeton)
+3. [Configurer](#3-configurer)
+4. [Utiliser](#4-utiliser)
+5. [Ce que le client envoie](#5-ce-que-le-client-envoie)
+6. [Sécurité et fiabilité](#6-sécurité-et-fiabilité)
+7. [Rapport et état de reprise](#7-rapport-et-état-de-reprise)
+8. [Depuis les sources](#8-depuis-les-sources)
+9. [Publier une nouvelle version](#9-publier-une-nouvelle-version)
+
+---
+
+## 1. Télécharger
+
+Dans la page **Releases** du dépôt, prenez le fichier de votre système :
+
+| Système | Fichier |
+|---|---|
+| Windows 10/11 (64 bits) | `veldra-upload-windows-x86_64.exe` |
+| Linux (64 bits) | `veldra-upload-linux-x86_64` |
+
+Placez-le dans un dossier de travail avec un `config.json` (copie de
+`config.example.json`, aussi fourni dans la Release).
+
+- **Double-clic** : ouvre la fenêtre de prévisualisation.
+- **Terminal** : `veldra-upload --help` affiche toutes les options.
+
+Sous Linux, rendez d'abord le fichier exécutable :
+
+```bash
+chmod +x veldra-upload-linux-x86_64
+./veldra-upload-linux-x86_64 --version
+```
+
+> Windows peut afficher « Windows a protégé votre ordinateur » : l'exécutable
+> n'est pas signé. Cliquez sur **Informations complémentaires → Exécuter quand
+> même**, après avoir vérifié l'empreinte dans `SHA256SUMS.txt` si vous le
+> souhaitez (`certutil -hashfile veldra-upload-windows-x86_64.exe SHA256`).
+
+Dans la suite, `veldra-upload` désigne l'exécutable téléchargé (ou
+`python3 veldra_upload.py` depuis les sources).
+
+---
+
+## 2. Préparer le site et le jeton
+
+### Côté site
+
+L'envoi par API doit être activé dans le `.env` du site :
+
+```dotenv
+API_TORRENT_SUBMISSION=true
+```
+
+Sans cela, le site répond `envoi_api_desactive` et rien n'est publié.
+
+### Le jeton
+
+Sur le site : **Réglages → Accès et API → Créer un jeton**.
+
+- cochez la portée **« upload »** : un jeton de lecture seule est refusé ;
+- le compte doit avoir le droit de publier (comme pour le formulaire web) ;
+- le jeton commence par `atlas_` et n'est affiché qu'une fois : copiez-le ;
+- révoquez-le quand l'import est terminé si vous n'en avez plus besoin.
+
+Le client envoie le jeton uniquement dans l'en-tête
+`Authorization: Bearer …`, jamais dans l'adresse.
+
+---
+
+## 3. Configurer
+
+```bash
+cp config.example.json config.json
+```
+
+Renseignez au minimum l'adresse du site. Le jeton peut aller dans
+`config.json` (`"token": "atlas_…"`) ou, mieux, dans l'environnement pour ne
+jamais l'écrire sur disque :
+
+```bash
+# Linux
+export VELDRA_API_TOKEN="atlas_..."
+```
+
+```bat
+:: Windows (invite de commandes)
+set VELDRA_API_TOKEN=atlas_...
+```
+
+| Variable | Rôle |
+|---|---|
+| `VELDRA_API_TOKEN` | jeton (prioritaire sur `config.json`) |
+| `VELDRA_BASE_URL` | adresse du site, `https://` obligatoire |
+| `VELDRA_DEFAULT_CATEGORY` | catégorie par défaut |
+| `VELDRA_VISIBILITY` | filtre `all`, `private` ou `public` |
+
+Principales clés de `config.json` :
+
+| Clé | Rôle |
+|---|---|
+| `base_url` | adresse du site (`https://veldra.cc`) |
+| `default_category` | catégorie utilisée si rien d'autre ne correspond |
+| `category_rules` | règles « expression régulière sur le titre → catégorie » |
+| `attribute_rules` | règles « expression régulière sur le titre → attribut » |
+| `description_template` | gabarit de description (`{title}`, `{size}`, `{files}`, `{filename}`) |
+| `visibility` | `all`, `private` ou `public` |
+| `delay_seconds` | pause entre deux envois (1,5 s par défaut) |
+| `timeout_seconds` | délai d'attente d'une réponse (90 s par défaut) |
+| `max_retries` | nouvelles tentatives sur erreur serveur ou délai dépassé |
+| `max_screenshots` | nombre maximal de captures jointes |
+| `team_id`, `is_freeleech`, `is_exclusive`, `show_uploader` | options d'envoi par défaut |
+
+`config.json`, `state.json` et les rapports sont exclus de Git
+(`.gitignore`) : ne publiez jamais votre jeton.
+
+---
+
+## 4. Utiliser
+
+### Fenêtre de prévisualisation
+
+Double-cliquez sur l'exécutable, ou :
+
+```bash
+veldra-upload --gui --dir ./torrents
+```
+
+La fenêtre lit les `.torrent` en local et affiche, sans aucune connexion ni
+envoi : titre, catégorie, taille, type (privé, public, sans tracker),
+`info_hash`, description et fichiers joints. Les fichiers au format invalide
+sont en rouge. Le bouton **Exporter le CSV** produit un fichier réutilisable
+avec `--csv`.
+
+### Ligne de commande
+
+```bash
+# Vérifier le jeton, lister catégories et attributs (id, obligatoires, valeurs)
+veldra-upload --list-categories
+
+# Démonstration hors-ligne : aucune connexion, catégories locales
+veldra-upload --demo --dir ./torrents
+
+# Simulation (comportement par défaut) : lit les catégories du site, n'envoie rien
+veldra-upload --dir ./torrents
+
+# Publication réelle : demande de taper « oui » avant le premier envoi
+veldra-upload --dir ./torrents --envoyer
+
+# Publication sans question (tâche planifiée, script)
+veldra-upload --dir ./torrents --envoyer --oui
+
+# Uniquement les torrents privés, catégorie imposée, piloté par un CSV
+veldra-upload --dir ./torrents --private-only --category films --csv lot.csv --envoyer
+```
+
+| Option | Rôle |
+|---|---|
+| `--dir DOSSIER` | dossier à parcourir (sous-dossiers compris) |
+| `--file FICHIER` | un `.torrent` précis (répétable) |
+| `--envoyer` | publie réellement (sinon : simulation) |
+| `--oui` | avec `--envoyer`, confirme d'avance |
+| `--dry-run` | simulation explicite (déjà le défaut) |
+| `--demo` / `--offline` | aucune connexion au site |
+| `--category SLUG` | catégorie (slug ou id) pour tout le lot |
+| `--csv FICHIER` | réglages par fichier (voir plus bas) |
+| `--visibility MODE` | `all`, `private` ou `public` |
+| `--private-only` / `--public-only` | raccourcis du filtre |
+| `--limit N` | ne traite que les N premiers fichiers |
+| `--delay S` / `--timeout S` | pause entre envois / délai de réponse |
+| `--state FICHIER` | état de reprise (`state.json`) |
+| `--report FICHIER` | rapport CSV (`upload-report-<date>.csv`) |
+| `--force` | renvoie même ce qui figure dans l'état |
+| `--no-recursive` | ignore les sous-dossiers |
+| `--gui` | ouvre la fenêtre |
+| `--verbose` | détail des réponses d'erreur |
+
+Codes de sortie : `0` tout va bien, `1` au moins un échec ou un fichier
+invalide, `2` erreur de configuration, `3` envoi annulé (pas de confirmation),
+`130` interruption.
+
+### Le fichier CSV
+
+Une ligne par `.torrent`, désigné par son nom, son chemin relatif ou son nom
+sans extension. Toutes les colonnes sauf `file` sont facultatives.
+
+```csv
+file,title,category,description,attributes,team_id,is_freeleech,is_exclusive,show_uploader,tmdb_id,imdb_id,tvdb_id
+Documentaire.2024.1080p.torrent,Documentaire (2024) 1080p,films,"Résumé du documentaire, au moins vingt caractères.","qualite:1080p,langue:vf",,,,,,,
+```
+
+Exemple complet : [`uploads.example.csv`](uploads.example.csv).
+
+---
+
+## 5. Ce que le client envoie
+
+Pour chaque `.torrent`, le client lit et valide le fichier, applique le
+filtre, résout les champs ci-dessous puis envoie `POST /api/v1/torrents`
+(`multipart/form-data`). Tout est vérifié **avant** le premier envoi : un
+fichier incomplet est ignoré et signalé, jamais publié à moitié.
+
+### Titre
+
+1. colonne `title` du CSV ;
+2. nom interne du torrent ;
+3. nom du fichier.
+
+### Catégorie
+
+1. `--category` ;
+2. colonne `category` du CSV (slug, nom ou id) ;
+3. `category_rules` de `config.json` ;
+4. `default_category`.
+
+Les identifiants viennent de `/api/v1/categories`. Si aucune catégorie n'est
+trouvée, le fichier est ignoré plutôt que publié au hasard.
+
+### Attributs
+
+Certaines catégories exigent des attributs (par exemple la qualité d'un film).
+`--list-categories` affiche, pour chaque catégorie, les attributs, s'ils sont
+obligatoires, et leurs valeurs possibles.
+
+Sources, cumulées :
+
+1. colonne `attributes` du CSV, valeurs séparées par des virgules ;
+2. `attribute_rules` de `config.json`, par exemple :
+
+   ```json
+   "attribute_rules": [
+     { "pattern": "(?i)\\b1080p\\b", "attribute": "qualite:1080p" },
+     { "pattern": "(?i)\\b(2160p|4k)\\b", "attribute": "qualite:2160p" }
+   ]
+   ```
+
+Chaque valeur s'écrit `groupe:valeur` (`qualite:1080p`), avec le seul nom de
+la valeur s'il n'est pas ambigu (`VF`), ou avec son identifiant (`101`). Un
+fichier auquel il manque un attribut obligatoire est ignoré avec le message
+`attribut obligatoire manquant : …`.
+
+### Description (20 à 20 000 caractères)
+
+1. colonne `description` du CSV ;
+2. fichier texte voisin `MonFichier.txt` (s'il fait au moins 20 caractères) ;
+3. gabarit `description_template`.
+
+Une description du CSV trop courte est **refusée**, pas remplacée en silence :
+le fichier est ignoré avec `description trop courte (CSV)`.
+
+### Fichiers joints
+
+- **NFO** : `MonFichier.nfo` à côté du `.torrent` ;
+- **captures** : `MonFichier.jpg` et ses variantes numérotées
+  `MonFichier-1.png`, `MonFichier_2.webp`, `MonFichier (3).jpg`…
+
+Les captures sont associées au torrent **exact** : l'image
+`MonFichier.Bonus.jpg` d'un autre torrent du même dossier n'est pas jointe.
+
+### Filtre privé / public
+
+| Mode | Ce qui passe |
+|---|---|
+| `all` (défaut) | tous les torrents valides |
+| `private` | ceux dont le bloc `info` contient `private: 1` |
+| `public` | tous les autres, y compris les torrents sans tracker |
+
+### Validation du format
+
+Chaque fichier est décodé localement avec les règles du format BitTorrent et
+les limites du site : bencode strict, 2 Mio maximum, bloc `info` complet,
+`pieces` cohérent avec la taille, chemins sûrs, 20 000 fichiers au plus. Un
+fichier invalide est signalé (`⚠ format torrent invalide : …`, ligne rouge
+dans la fenêtre, statut `invalid` dans le rapport) et n'est jamais envoyé.
+
+---
+
+## 6. Sécurité et fiabilité
+
+- **https obligatoire** : le client refuse une adresse en `http://` (seul
+  `http://localhost` est accepté, pour le développement). Il refuse aussi de
+  suivre une redirection, qui pourrait renvoyer le jeton vers une autre adresse.
+- **Confirmation** : rien n'est publié sans `--envoyer`, et `--envoyer`
+  demande de taper `oui`, sauf avec `--oui`. Sans terminal interactif et sans
+  `--oui`, l'envoi est refusé.
+- **Délai dépassé** : un serveur trop lent ne fait pas planter le client.
+  L'envoi est retenté, puis marqué `uncertain` (« a peut-être abouti ») ; le
+  lot continue et le rapport est conservé.
+- **Erreur serveur puis doublon** : si une tentative reçoit une erreur `5xx`
+  (ou n'a pas de réponse) et que la suivante reçoit `torrent_en_double`, le
+  premier envoi a très probablement été enregistré. Le fichier est compté
+  `probablement publié`, pas comme un doublon préexistant.
+- **Limite de débit** : le site accepte 120 requêtes par minute et par jeton ;
+  la pause par défaut (1,5 s) reste bien en dessous. Un `429` est attendu puis
+  retenté.
+- **Erreurs lisibles** : jeton invalide, portée « upload » absente, droit de
+  publication manquant, API désactivée, champs refusés… sont expliqués en
+  clair.
+
+---
+
+## 7. Rapport et état de reprise
+
+### Rapport CSV
+
+Écrit **au fil de l'eau** : même après une interruption, il contient tous les
+fichiers déjà traités.
+
+| Statut | Signification |
+|---|---|
+| `active` | publié et en ligne |
+| `pending` | envoyé, en attente de validation par l'équipe |
+| `probable` | doublon reçu après une erreur serveur : probablement publié par cet envoi |
+| `uncertain` | pas de réponse exploitable : vérifiez sur le site |
+| `duplicate` | ce torrent existait déjà sur le site |
+| `dry-run` | simulation : aurait été envoyé |
+| `filtered` | exclu par le filtre privé/public |
+| `invalid` | format torrent invalide |
+| `skipped` | catégorie, attribut ou description manquant, ou déjà traité |
+| `failed` | erreur réseau, HTTP ou de lecture |
+
+### État de reprise (`state.json`)
+
+Chaque torrent traité y est noté par son `info_hash`. Au lancement suivant,
+il est ignoré, y compris les envois `uncertain` : vérifiez-les sur le site,
+puis relancez avec `--force` si nécessaire.
+
+Le fichier est écrit de façon **atomique** (fichier temporaire puis
+remplacement) : une coupure ne le laisse jamais à moitié écrit. S'il est
+illisible, le client s'arrête au lieu de tout renvoyer.
+
+Un torrent publié en `pending` doit être mis en seed par le compte qui l'a
+envoyé pour que l'équipe puisse le valider.
+
+---
+
+## 8. Depuis les sources
+
+Python 3.9 ou plus récent. La fenêtre utilise Tkinter (inclus sous Windows ;
+sous Linux : `sudo apt install python3-tk`).
+
+```bash
+python3 veldra_upload.py --help
+python3 veldra_upload.py --gui
+python3 -m unittest discover -s tests -v
+```
+
+Lanceurs de la fenêtre : `lancer-windows.bat`, `lancer-linux.sh`,
+`lancer-macos.command`.
+
+---
+
+## 9. Publier une nouvelle version
+
+1. Mettre à jour `__version__` dans `veldra_upload.py`.
+2. Créer et pousser le tag correspondant :
+
+   ```bash
+   git tag v1.1.0
+   git push origin v1.1.0
+   ```
+
+GitHub Actions lance les tests sous Windows et Linux, construit les deux
+exécutables avec PyInstaller et les publie dans une Release, avec
+`config.example.json`, `uploads.example.csv` et `SHA256SUMS.txt`.
+
+---
+
+## Licence
+
+GNU GPL v3, comme le site Veldra. Voir [`LICENSE`](LICENSE).
