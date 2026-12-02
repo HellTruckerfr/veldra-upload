@@ -51,5 +51,10 @@
     }
   ],
   "attribute_rules": [],
-  "check_updates": true
+  "check_updates": true,
+  "data_dir": null,
+  "seed_check": "rapide",
+  "qbittorrent_url": null,
+  "qbittorrent_username": "",
+  "seeders_check_after_upload": true
 }

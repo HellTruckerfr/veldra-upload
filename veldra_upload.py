@@ -68,11 +68,13 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
+import veldra_seed as seed
+
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -199,6 +201,17 @@ class Config:
     screenshot_extensions: tuple[str, ...] = IMAGE_EXTENSIONS
     # Recherche d'une nouvelle version au lancement de la fenêtre (GitHub).
     check_updates: bool = True
+    # Vérification du seed avant envoi : dossier des données téléchargées et
+    # mode (off, fichiers, rapide, complet). Sans dossier, rien n'est vérifié.
+    data_dir: Optional[str] = None
+    seed_check: str = "rapide"
+    # qBittorrent (interface Web), facultatif. Le mot de passe peut venir de
+    # VELDRA_QBT_PASSWORD pour ne pas l'écrire dans config.json.
+    qbittorrent_url: Optional[str] = None
+    qbittorrent_username: str = ""
+    qbittorrent_password: str = ""
+    # Après l'envoi, demande au site combien de seeders voit le tracker.
+    seeders_check_after_upload: bool = True
 
 
 def validate_base_url(url: str) -> str:
@@ -274,11 +287,14 @@ def load_config(path: Path) -> Config:
     config.token = os.environ.get("VELDRA_API_TOKEN", config.token)
     if os.environ.get("VELDRA_DEFAULT_CATEGORY"):
         config.default_category = os.environ["VELDRA_DEFAULT_CATEGORY"]
+    if os.environ.get("VELDRA_QBT_PASSWORD"):
+        config.qbittorrent_password = os.environ["VELDRA_QBT_PASSWORD"]
     if os.environ.get("VELDRA_VISIBILITY"):
         config.visibility = os.environ["VELDRA_VISIBILITY"]
 
     try:
         config.visibility = normalize_visibility(str(config.visibility))
+        config.seed_check = seed.normalize_mode(config.seed_check)
     except ValueError as exc:
         raise SystemExit(f"Configuration : {exc}") from exc
 
@@ -410,6 +426,12 @@ class TorrentMeta:
     announce_urls: list[str] = field(default_factory=list)
     piece_length: int = 0
     piece_count: int = 0
+    # Fichiers décrits (segments de chemin, taille) et empreintes des pièces :
+    # servent à vérifier que les données sont bien présentes (seed).
+    files: list[tuple[tuple[str, ...], int]] = field(default_factory=list, repr=False)
+    pieces: bytes = field(default=b"", repr=False)
+    multi_file: bool = False
+    root_name: str = ""
 
     @property
     def is_public(self) -> bool:
@@ -609,7 +631,19 @@ def read_torrent(path: Path) -> TorrentMeta:
     start, end = spans["info"]
     info_hash = hashlib.sha1(data[start:end]).hexdigest()
 
+    if b"files" in info:
+        entries = [
+            (tuple(segment.decode("utf-8") for segment in entry[b"path"]), int(entry[b"length"]))
+            for entry in info[b"files"]
+        ]
+    else:
+        entries = [((info[b"name"].decode("utf-8"),), size)]
+
     return TorrentMeta(
+        root_name=info[b"name"].decode("utf-8"),
+        files=entries,
+        pieces=info[b"pieces"],
+        multi_file=b"files" in info,
         path=path,
         name=name,
         info_hash=info_hash,
@@ -1422,6 +1456,7 @@ class PreviewItem:
     attribute_ids: list[int] = field(default_factory=list)
     attribute_labels: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+    seed_note: str = ""
     error: Optional[str] = None
     invalid_format: bool = False
 
@@ -1634,6 +1669,49 @@ class Report:
 # ---------------------------------------------------------------------------
 
 
+def seed_settings(config: Config) -> seed.SeedSettings:
+    """Réglages de vérification du seed tirés de la configuration."""
+    client = None
+    if config.qbittorrent_url:
+        client = seed.QBittorrent(
+            config.qbittorrent_url, config.qbittorrent_username, config.qbittorrent_password
+        )
+    data_dir = Path(config.data_dir).expanduser() if config.data_dir else None
+    return seed.SeedSettings(mode=config.seed_check, data_dir=data_dir, client=client)
+
+
+def apply_seed_check(item: PreviewItem, settings: seed.SeedSettings) -> None:
+    """Vérifie le seed d'un fichier prêt à partir ; l'écarte sinon."""
+    if item.meta is None or item.error or not settings.enabled:
+        return
+    try:
+        item.seed_note = seed.check_seed(item.meta, settings)
+    except seed.SeedError as exc:
+        item.error = f"pas en seed : {exc}" if not str(exc).startswith("pas en seed") else str(exc)
+
+
+def check_seeders_after_upload(config: Config, torrent_ids: list[Any]) -> dict[Any, Optional[int]]:
+    """Nombre de seeders vus par le tracker pour chaque torrent publié.
+
+    Le tracker ne voit un seeder qu'une fois que le client BitTorrent annonce
+    le torrent publié : un 0 juste après l'envoi n'est pas forcément anormal.
+    """
+    result: dict[Any, Optional[int]] = {}
+    for torrent_id in torrent_ids:
+        try:
+            status, payload = _request(
+                "GET", f"{config.base_url}/api/v1/torrents/{int(torrent_id)}", config.token,
+                config.timeout_seconds,
+            )
+        except (TransportError, ValueError, TypeError):
+            result[torrent_id] = None
+            continue
+        data = _error_payload(payload)
+        seeders = _int_or_none(data.get("seeders")) if status == 200 else None
+        result[torrent_id] = seeders
+    return result
+
+
 def discover_torrents(directory: Path, recursive: bool) -> list[Path]:
     pattern = "**/*.torrent" if recursive else "*.torrent"
     return sorted(p for p in directory.glob(pattern) if p.is_file())
@@ -1741,6 +1819,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Avec --envoyer : confirme d'avance (scripts, tâches planifiées).",
     )
     parser.add_argument("--force", action="store_true", help="Réenvoyer même si déjà dans l'état.")
+    parser.add_argument(
+        "--donnees", "--data-dir", dest="data_dir", type=Path,
+        help="Dossier des données téléchargées : vérifie le seed avant l'envoi.",
+    )
+    parser.add_argument(
+        "--verif-seed", dest="seed_check", choices=seed.SEED_MODES,
+        help="Vérification des données : off, fichiers (tailles), rapide (échantillon), complet.",
+    )
+    parser.add_argument("--qbittorrent", help="Adresse de l'interface Web de qBittorrent (facultatif).")
     parser.add_argument("--no-recursive", action="store_true", help="Ne pas descendre dans les sous-dossiers.")
     parser.add_argument("--list-categories", action="store_true", help="Liste les catégories et attributs du site.")
     parser.add_argument("--offline", action="store_true", help="Aucun appel réseau : catégories locales.")
@@ -1805,6 +1892,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.timeout is not None:
         config.timeout_seconds = max(1.0, args.timeout)
+    if args.data_dir is not None:
+        config.data_dir = str(args.data_dir)
+    if args.seed_check is not None:
+        config.seed_check = args.seed_check
+    if args.qbittorrent:
+        config.qbittorrent_url = args.qbittorrent
+    try:
+        seeding = seed_settings(config)
+    except seed.SeedError as exc:
+        print(f"qBittorrent : {exc}", file=sys.stderr)
+        return 2
 
     if not config.token and not args.offline:
         print(
@@ -1865,6 +1963,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         items.append(build_preview(config, torrent_path, relative, overrides, args.category, catalog))
 
+    if seeding.enabled:
+        print("Vérification du seed (données locales"
+              + (" et qBittorrent" if seeding.client else "") + ")…")
+        for item in items:
+            if item.meta is None or item.error or not matches_visibility(item.meta, args.visibility):
+                continue
+            if not args.force and item.meta.info_hash in uploads:
+                continue
+            apply_seed_check(item, seeding)
+    elif not dry_run:
+        print("Attention : aucune vérification du seed (--donnees DOSSIER ou qbittorrent_url).")
+
     to_send = sum(
         1
         for item in items
@@ -1879,6 +1989,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Délai      : {config.delay_seconds}s entre deux envois")
     print(f"Mode       : {'SIMULATION (aucun envoi)' if dry_run else 'ENVOI RÉEL'}")
     print(f"Filtre     : {VISIBILITY_LABELS[args.visibility]}")
+    print(f"Seed       : {_seed_label(seeding)}")
     print("-" * 70)
 
     if not dry_run and to_send and not args.yes:
@@ -1902,11 +2013,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     }
 
     interrupted = False
+    published: list[Any] = []
     try:
         for index, item in enumerate(items, start=1):
-            _process_item(
+            torrent_id = _process_item(
                 index, len(items), item, args, config, dry_run, uploads, state, report, counters
             )
+            if torrent_id not in (None, ""):
+                published.append(torrent_id)
     except KeyboardInterrupt:
         interrupted = True
         print("\nInterrompu : le rapport contient les fichiers déjà traités.", file=sys.stderr)
@@ -1915,6 +2029,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if report.rows:
         print(f"\nRapport écrit : {report_path}")
+
+    if published and config.seeders_check_after_upload and not interrupted:
+        print("\nSeeders vus par le tracker :")
+        for torrent_id, seeders in check_seeders_after_upload(config, published).items():
+            if seeders is None:
+                print(f"  id {torrent_id} : inconnu")
+            elif seeders == 0:
+                print(f"  id {torrent_id} : 0 — ajoutez le .torrent du site à votre client et laissez-le en seed")
+            else:
+                print(f"  id {torrent_id} : {seeders} seeder(s)")
 
     print("\nRésumé")
     print("-" * 70)
@@ -1946,7 +2070,7 @@ def _process_item(
     state: dict[str, Any],
     report: Report,
     counters: dict[str, int],
-) -> None:
+) -> Any:
     torrent_path = item.path
     print(f"[{index}/{total}] {torrent_path.name}")
     meta = item.meta
@@ -1986,6 +2110,8 @@ def _process_item(
     print(f"      pièces     : {meta.piece_count} × {human_size(meta.piece_length)}")
     print(f"      info_hash  : {meta.info_hash}")
     print(f"      type       : {meta.kind}")
+    if item.seed_note:
+        print(f"      seed       : {item.seed_note}")
     if item.attribute_labels:
         print(f"      attributs  : {', '.join(item.attribute_labels)}")
     if item.nfo:
@@ -2019,6 +2145,7 @@ def _process_item(
                http_status=result.http_status, id=result.torrent_id, message=result.message[:300])
     if result.paused:
         _pause(config)
+    return result.torrent_id if result.counter in ("sent", "pending") else None
 
 
 
@@ -2125,6 +2252,15 @@ def send_item(
 def _existing_is_own(response: dict[str, Any]) -> bool:
     existing = response.get("existing")
     return isinstance(existing, dict) and existing.get("is_own") is True
+
+
+def _seed_label(settings: seed.SeedSettings) -> str:
+    parts: list[str] = []
+    if settings.mode != "off" and settings.data_dir is not None:
+        parts.append(f"données {settings.mode} dans {settings.data_dir}")
+    if settings.client is not None:
+        parts.append(f"qBittorrent {settings.client.url}")
+    return ", ".join(parts) or "non vérifié"
 
 
 def _pause(config: Config) -> None:

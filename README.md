@@ -131,6 +131,8 @@ Principales clés de `config.json` :
 | `timeout_seconds` | délai d'attente d'une réponse (90 s par défaut) |
 | `max_retries` | nouvelles tentatives sur erreur serveur ou délai dépassé |
 | `max_screenshots` | nombre maximal de captures jointes |
+| `data_dir`, `seed_check` | vérification du seed (voir plus bas) |
+| `qbittorrent_url`, `qbittorrent_username` | qBittorrent (mot de passe : `VELDRA_QBT_PASSWORD`) |
 | `check_updates` | recherche de mise à jour au lancement de la fenêtre (`true`) |
 | `team_id`, `is_freeleech`, `is_exclusive`, `show_uploader` | options d'envoi par défaut |
 
@@ -149,7 +151,8 @@ Double-cliquez sur l'exécutable, ou :
 veldra-upload --gui --dir ./torrents
 ```
 
-1. Choisissez le dossier de `.torrent` (et, si besoin, un CSV de réglages),
+1. Choisissez le dossier de `.torrent`, le dossier des **Données** (pour
+   vérifier le seed) et, si besoin, un CSV de réglages,
    puis cliquez sur **Analyser** : la fenêtre affiche titre, catégorie,
    taille, type (privé, public, sans tracker), attributs, description et
    fichiers joints. Rien n'est envoyé.
@@ -184,6 +187,9 @@ veldra-upload --dir ./torrents --envoyer
 # Publication sans question (tâche planifiée, script)
 veldra-upload --dir ./torrents --envoyer --oui
 
+# Vérifier le seed (données dans ~/Téléchargements) avant de publier
+veldra-upload --dir ./torrents --donnees ~/Téléchargements --envoyer
+
 # Uniquement les torrents privés, catégorie imposée, piloté par un CSV
 veldra-upload --dir ./torrents --private-only --category films --csv lot.csv --envoyer
 ```
@@ -205,6 +211,9 @@ veldra-upload --dir ./torrents --private-only --category films --csv lot.csv --e
 | `--state FICHIER` | état de reprise (`state.json`) |
 | `--report FICHIER` | rapport CSV (`upload-report-<date>.csv`) |
 | `--force` | renvoie même ce qui figure dans l'état |
+| `--donnees DOSSIER` | dossier des données : vérifie le seed avant l'envoi |
+| `--verif-seed MODE` | `rapide`, `complet`, `fichiers` ou `off` |
+| `--qbittorrent URL` | interface Web de qBittorrent (facultatif) |
 | `--no-recursive` | ignore les sous-dossiers |
 | `--gui` | ouvre la fenêtre |
 | `--verbose` | détail des réponses d'erreur |
@@ -292,6 +301,39 @@ le fichier est ignoré avec `description trop courte (CSV)`.
 
 Les captures sont associées au torrent **exact** : l'image
 `MonFichier.Bonus.jpg` d'un autre torrent du même dossier n'est pas jointe.
+
+### Vérification du seed
+
+Un torrent que personne ne partage est refusé ou reste en attente sur le
+site. Avant l'envoi, le tracker ne connaît pas encore le torrent : le client
+vérifie donc **sur votre machine** que vous pouvez le partager, et n'envoie
+pas un torrent qui échoue (`pas en seed : …` dans le rapport).
+
+1. **Données présentes** : indiquez le dossier où votre client BitTorrent
+   range les téléchargements (`--donnees DOSSIER`, `data_dir`, ou le champ
+   **Données** de la fenêtre). Le client vérifie que chaque fichier existe
+   avec la bonne taille, puis compare les pièces à leurs empreintes SHA-1 :
+
+   | Mode (`--verif-seed`, `seed_check`) | Contrôle |
+   |---|---|
+   | `rapide` (défaut) | tailles + 8 pièces réparties sur tout le contenu |
+   | `complet` | tailles + toutes les pièces (long pour de gros fichiers) |
+   | `fichiers` | tailles seulement |
+   | `off` | aucun |
+
+2. **qBittorrent** (facultatif) : avec `qbittorrent_url` (et
+   `qbittorrent_username`, mot de passe dans `VELDRA_QBT_PASSWORD`), le client
+   demande à l'interface Web de qBittorrent si le torrent est chargé, complet
+   et en partage (pas en pause). http n'est accepté que sur la machine ou le
+   réseau local.
+
+Après l'envoi, le client demande au site combien de seeders voit le tracker
+pour chaque torrent publié (`seeders_check_after_upload`). Le tracker ne vous
+voit qu'une fois le `.torrent` **téléchargé depuis le site** ajouté à votre
+client : un 0 juste après l'envoi signifie qu'il reste cette étape.
+
+Sans dossier des données ni qBittorrent, rien n'est vérifié : la
+confirmation d'envoi le signale.
 
 ### Filtre privé / public
 
@@ -412,8 +454,8 @@ seulement la nouvelle version à télécharger.
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.3.0
-   git push origin v1.3.0
+   git tag v1.4.0
+   git push origin v1.4.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux

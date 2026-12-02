@@ -76,6 +76,7 @@ class UploadPreviewApp:
         self.publishing = False
         self.stop_requested = threading.Event()
         self.iid_by_item: dict[int, str] = {}
+        self.seeding = core.seed.SeedSettings()
         self.base_dir = self._base_dir()
         self.state_path = self.base_dir / "state.json"
 
@@ -184,6 +185,30 @@ class UploadPreviewApp:
         self.folder_entry = ttk.Entry(folder_row, textvariable=self.folder_var)
         self.folder_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         ttk.Button(folder_row, text="Parcourir…", command=self.choose_folder).pack(side="left")
+
+        # Données téléchargées : vérification du seed avant l'envoi.
+        data_row = ttk.Frame(outer)
+        data_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(data_row, text="Données :", width=10).pack(side="left")
+        self.data_var = tk.StringVar(value=self.config.data_dir or "")
+        ttk.Entry(data_row, textvariable=self.data_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(data_row, text="Choisir…", command=self.choose_data_dir).pack(side="left")
+        ttk.Label(data_row, text="Vérif. seed :").pack(side="left", padx=(10, 4))
+        self.seed_labels = {
+            "Rapide (échantillon)": "rapide",
+            "Complète (toutes les pièces)": "complet",
+            "Tailles seulement": "fichiers",
+            "Aucune": "off",
+        }
+        default_seed = next(
+            (label for label, mode in self.seed_labels.items() if mode == self.config.seed_check),
+            "Rapide (échantillon)",
+        )
+        self.seed_var = tk.StringVar(value=default_seed)
+        ttk.Combobox(
+            data_row, textvariable=self.seed_var, state="readonly", width=26,
+            values=list(self.seed_labels),
+        ).pack(side="left")
 
         # CSV facultatif : titres, catégories, descriptions, attributs.
         csv_row = ttk.Frame(outer)
@@ -374,6 +399,14 @@ class UploadPreviewApp:
         )
         if chosen:
             self.folder_var.set(chosen)
+
+    def choose_data_dir(self) -> None:
+        chosen = filedialog.askdirectory(
+            title="Dossier des données téléchargées (celui de votre client BitTorrent)",
+            initialdir=self.data_var.get() or os.path.expanduser("~"),
+        )
+        if chosen:
+            self.data_var.set(chosen)
 
     def choose_csv(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -597,6 +630,12 @@ class UploadPreviewApp:
             "Les torrents seront visibles sur le site (ou envoyés en validation).\n"
             + (f"{len(already)} fichier(s) déjà traité(s) seront ignorés.\n" if already else "")
             + (f"{blocked} fichier(s) en erreur ne seront pas envoyés.\n" if blocked else "")
+            + (
+                ""
+                if self.seeding.enabled
+                else "\n⚠ Seed NON vérifié : indiquez le dossier des données pour\n"
+                "écarter les torrents que vous ne partagez pas.\n"
+            )
             + f"Durée estimée : {minutes:.0f} min environ.",
             icon="warning",
             default="no",
@@ -621,6 +660,7 @@ class UploadPreviewApp:
 
     def _publish_worker(self, items: list[core.PreviewItem], state: dict, report_path: Path) -> None:
         counters: dict[str, int] = {}
+        self._published_ids: list = []
         report = core.Report(report_path)
         try:
             for index, item in enumerate(items, start=1):
@@ -629,6 +669,8 @@ class UploadPreviewApp:
                 self.queue.put(("publish_progress", (index, len(items), item.path.name)))
                 result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
                 counters[result.counter] = counters.get(result.counter, 0) + 1
+                if result.counter in ("sent", "pending") and result.torrent_id not in (None, ""):
+                    self._published_ids.append(result.torrent_id)
                 meta = item.meta
                 report.add(file=item.path, info_hash=meta.info_hash if meta else "", title=item.title,
                            category=item.category_slug, status=result.report_status,
@@ -640,6 +682,17 @@ class UploadPreviewApp:
                     deadline = time.monotonic() + self.config.delay_seconds
                     while time.monotonic() < deadline and not self.stop_requested.is_set():
                         time.sleep(0.2)
+            published = [ids for ids in self._published_ids]
+            if published and self.config.seeders_check_after_upload and not self.stop_requested.is_set():
+                self.queue.put(("info", "Seeders vus par le tracker :"))
+                for torrent_id, seeders in core.check_seeders_after_upload(self.config, published).items():
+                    if seeders is None:
+                        text = "inconnu"
+                    elif seeders == 0:
+                        text = "0 — ajoutez le .torrent du site à votre client et laissez-le en seed"
+                    else:
+                        text = f"{seeders} seeder(s)"
+                    self.queue.put(("info", f"  id {torrent_id} : {text}"))
         except Exception as exc:  # noqa: BLE001
             self.queue.put(("info", f"Erreur pendant la publication : {exc.__class__.__name__} : {exc}"))
         finally:
@@ -696,9 +749,27 @@ class UploadPreviewApp:
                 self._refresh_buttons()
                 return
 
+        data_text = self.data_var.get().strip()
+        seed_config = core.Config(**{**self.config.__dict__})
+        seed_config.data_dir = data_text or None
+        seed_config.seed_check = self.seed_labels.get(self.seed_var.get(), "rapide")
+        try:
+            seeding = core.seed_settings(seed_config)
+        except core.seed.SeedError as exc:
+            messagebox.showerror("qBittorrent", str(exc))
+            self.scanning = False
+            self._refresh_buttons()
+            return
+        if data_text and not Path(data_text).is_dir():
+            messagebox.showerror("Dossier des données introuvable", data_text)
+            self.scanning = False
+            self._refresh_buttons()
+            return
+        self.seeding = seeding
+
         worker = threading.Thread(
             target=self._scan_worker,
-            args=(folder, recursive, limit, forced, visibility, overrides),
+            args=(folder, recursive, limit, forced, visibility, overrides, seeding),
             daemon=True,
         )
         worker.start()
@@ -711,6 +782,7 @@ class UploadPreviewApp:
         forced: Optional[str],
         visibility: str,
         overrides: dict,
+        seeding: "core.seed.SeedSettings",
     ) -> None:
         try:
             files = core.discover_torrents(folder, recursive)
@@ -720,6 +792,7 @@ class UploadPreviewApp:
 
             self.queue.put(("info", f"{total} fichier(s) .torrent trouvé(s) ; analyse de {len(files)}."))
             self.queue.put(("info", f"Filtre : {core.VISIBILITY_LABELS[visibility]}."))
+            self.queue.put(("info", f"Seed : {core._seed_label(seeding)}."))
 
             filtered = 0
             for index, torrent_path in enumerate(files, start=1):
@@ -740,6 +813,7 @@ class UploadPreviewApp:
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
                 else:
+                    core.apply_seed_check(item, seeding)
                     self.queue.put(("row", item))
 
                 if index % 25 == 0 or index == len(files):
@@ -926,6 +1000,8 @@ class UploadPreviewApp:
                 if item.screenshots
                 else "captures : aucune"
             )
+            if item.seed_note:
+                extras.append(f"seed : {item.seed_note}")
             if item.attribute_labels:
                 extras.append(f"attributs : {', '.join(item.attribute_labels)}")
             if meta.announce:

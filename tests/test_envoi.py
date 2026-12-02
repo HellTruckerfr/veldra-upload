@@ -90,6 +90,9 @@ class FakeServer:
     def __call__(self, method, url, token, timeout, *, body=None, content_type=None):
         if method == "GET" and url.endswith("/api/v1/categories"):
             return 200, json.dumps(self.categories).encode()
+        if method == "GET" and "/api/v1/torrents/" in url:
+            self.seeder_checks = getattr(self, "seeder_checks", 0) + 1
+            return 200, json.dumps({"id": int(url.rsplit("/", 1)[1]), "seeders": 1}).encode()
         if method == "POST" and url.endswith("/api/v1/torrents"):
             self.post_calls += 1
             outcome = self.posts.pop(0)
@@ -176,6 +179,7 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertEqual(server.post_calls, 1)
         self.assertEqual(self.report()[0]["status"], "active")
         self.assertEqual(list(self.state()["uploads"].values())[0]["id"], 42)
+        self.assertIn("id 42 : 1 seeder(s)", output)
 
     def test_offline_and_send_are_incompatible(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())
