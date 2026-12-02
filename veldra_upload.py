@@ -72,7 +72,7 @@ from urllib.parse import urlparse
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -197,6 +197,8 @@ class Config:
     # "groupe:valeur"} ajoutent une valeur d'attribut quand le titre correspond.
     attribute_rules: list[dict[str, str]] = field(default_factory=list)
     screenshot_extensions: tuple[str, ...] = IMAGE_EXTENSIONS
+    # Recherche d'une nouvelle version au lancement de la fenêtre (GitHub).
+    check_updates: bool = True
 
 
 def validate_base_url(url: str) -> str:
@@ -1744,6 +1746,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offline", action="store_true", help="Aucun appel réseau : catégories locales.")
     parser.add_argument("--demo", action="store_true", help="Démo : équivaut à --offline.")
     parser.add_argument("--gui", action="store_true", help="Ouvre l'interface graphique (Tkinter).")
+    parser.add_argument(
+        "--verifier-maj", "--check-update", dest="check_update", action="store_true",
+        help="Indique si une nouvelle version est publiée sur GitHub.",
+    )
+    parser.add_argument(
+        "--mise-a-jour", "--update", dest="update", action="store_true",
+        help="Télécharge et installe la nouvelle version (après confirmation).",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Affiche le détail des réponses.")
     return parser
 
@@ -1768,6 +1778,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             visibility=gui_visibility,
         )
         return 0
+
+    if args.check_update or args.update:
+        return run_update(args.update, args.yes)
 
     if args.demo:
         args.offline = True
@@ -1996,15 +2009,54 @@ def _process_item(
                    message=item.description[:120].replace("\n", " "))
         return
 
+    result = send_item(config, item, uploads, state, args.state)
+    counters[result.counter] += 1
+    print(f"      {result.label}")
+    if args.verbose and result.response and result.report_status in ("failed", "uncertain"):
+        print(f"        {json.dumps(result.response, ensure_ascii=False)[:800]}")
+    report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
+               category=item.category_slug, status=result.report_status,
+               http_status=result.http_status, id=result.torrent_id, message=result.message[:300])
+    if result.paused:
+        _pause(config)
+
+
+
+@dataclass
+class SendResult:
+    """Issue d'un envoi, partagée par la ligne de commande et la fenêtre."""
+
+    counter: str  # clé du compteur : sent, pending, probable, duplicate, failed
+    report_status: str  # statut du rapport CSV
+    label: str  # ligne lisible pour l'utilisateur
+    message: str = ""
+    torrent_id: Any = ""
+    http_status: Any = ""
+    response: dict[str, Any] = field(default_factory=dict)
+    paused: bool = True  # faux si rien n'est parti (pas de pause utile)
+
+
+def send_item(
+    config: Config,
+    item: PreviewItem,
+    uploads: dict[str, Any],
+    state: dict[str, Any],
+    state_path: Path,
+) -> SendResult:
+    """Envoie un fichier déjà analysé et met à jour l'état de reprise."""
+    meta = item.meta
+    assert meta is not None and item.category_id is not None
+    title = item.title
+
     def remember(status: str, torrent_id: Any = "") -> None:
         uploads[meta.info_hash] = {
             "id": torrent_id,
             "status": status,
             "title": title,
-            "file": str(torrent_path),
+            "file": str(item.path),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        save_state(args.state, state)
+        save_state(state_path, state)
 
     try:
         status, response = upload_torrent(
@@ -2012,22 +2064,12 @@ def _process_item(
             item.nfo, item.screenshots,
         )
     except TransportError as exc:
-        print(f"      ✗ {exc}")
-        counters["failed"] += 1
         if exc.ambiguous:
             # Peut-être publié : on le note pour ne pas le renvoyer en aveugle.
             remember("uncertain")
-        report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
-                   category=item.category_slug,
-                   status="uncertain" if exc.ambiguous else "failed", message=str(exc))
-        _pause(config)
-        return
+        return SendResult("failed", "uncertain" if exc.ambiguous else "failed", f"✗ {exc}", str(exc))
     except OSError as exc:
-        print(f"      ✗ lecture impossible : {exc}")
-        counters["failed"] += 1
-        report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
-                   category=item.category_slug, status="failed", message=str(exc))
-        return
+        return SendResult("failed", "failed", f"✗ lecture impossible : {exc}", str(exc), paused=False)
 
     uncertain = bool(response.pop("_uncertain", False))
     message = explain_error(status, response) if status >= 400 else ""
@@ -2038,57 +2080,46 @@ def _process_item(
         warnings = response.get("warnings") or []
         remember(state_status, torrent_id)
         if state_status == "pending":
-            counters["pending"] += 1
-            label = f"en attente de validation (id {torrent_id})"
+            counter, label = "pending", f"en attente de validation (id {torrent_id})"
         else:
-            counters["sent"] += 1
-            label = f"en ligne (id {torrent_id})"
+            counter, label = "sent", f"en ligne (id {torrent_id})"
         suffix = f" — avertissements : {', '.join(map(str, warnings))}" if warnings else ""
-        print(f"      ✓ {label}{suffix}")
-        report_status = state_status
-        message = ", ".join(map(str, warnings))
-    elif status == 409 and _existing_is_own(response):
+        return SendResult(counter, state_status, f"✓ {label}{suffix}", ", ".join(map(str, warnings)),
+                          torrent_id, status, response)
+
+    if status == 409 and _existing_is_own(response):
         # Le site reconnaît un envoi précédent du même compte : réussi.
         existing = response.get("existing") or {}
         torrent_id = existing.get("id", "")
         state_status = str(existing.get("status") or "active")
         remember(state_status, torrent_id)
-        counters["pending" if state_status == "pending" else "sent"] += 1
-        print(f"      ✓ déjà publié par ce compte (id {torrent_id}, {state_status})")
-        report_status = state_status
-        message = "déjà publié par ce compte"
-        response = {"id": torrent_id}
-    elif status == 409 and uncertain:
+        return SendResult("pending" if state_status == "pending" else "sent", state_status,
+                          f"✓ déjà publié par ce compte (id {torrent_id}, {state_status})",
+                          "déjà publié par ce compte", torrent_id, status, response)
+
+    if status == 409 and uncertain:
         # Une tentative précédente a reçu une erreur serveur ou n'a pas eu de
         # réponse : le serveur l'a très probablement enregistrée, et c'est notre
         # propre envoi qu'il signale en doublon. Ce n'est pas un doublon préexistant.
-        counters["probable"] += 1
-        print("      ✓? probablement publié : doublon signalé après une erreur serveur — vérifiez sur le site")
         remember("probable")
-        report_status = "probable"
-        message = "doublon après erreur serveur : probablement publié par cet envoi"
-    elif status == 409:
-        counters["duplicate"] += 1
-        print("      = doublon : ce torrent existe déjà (info_hash identique)")
+        return SendResult("probable", "probable",
+                          "✓? probablement publié : doublon signalé après une erreur serveur — vérifiez sur le site",
+                          "doublon après erreur serveur : probablement publié par cet envoi",
+                          "", status, response)
+
+    if status == 409:
         remember("duplicate")
-        report_status = "duplicate"
+        return SendResult("duplicate", "duplicate", "= doublon : ce torrent existe déjà (info_hash identique)",
+                          message, "", status, response)
+
+    if uncertain and status in RETRYABLE_STATUS:
+        message += " — l'envoi a peut-être abouti : vérifiez sur le site"
+        remember("uncertain")
+        report_status = "uncertain"
     else:
-        counters["failed"] += 1
-        if uncertain and status in RETRYABLE_STATUS:
-            message += " — l'envoi a peut-être abouti : vérifiez sur le site"
-            remember("uncertain")
-            report_status = "uncertain"
-        else:
-            report_status = "failed"
-        print(f"      ✗ HTTP {status} — {message[:300]}")
-        if args.verbose and response:
-            print(f"        {json.dumps(response, ensure_ascii=False)[:800]}")
-
-    report.add(file=torrent_path, info_hash=meta.info_hash, title=title,
-               category=item.category_slug, status=report_status, http_status=status,
-               id=response.get("id", ""), message=message[:300])
-
-    _pause(config)
+        report_status = "failed"
+    return SendResult("failed", report_status, f"✗ HTTP {status} — {message[:300]}", message,
+                      response.get("id", ""), status, response)
 
 
 def _existing_is_own(response: dict[str, Any]) -> bool:
@@ -2101,9 +2132,56 @@ def _pause(config: Config) -> None:
         time.sleep(config.delay_seconds)
 
 
+def run_update(install: bool, assume_yes: bool) -> int:
+    """Vérifie (et installe si demandé) la dernière version publiée."""
+    import veldra_update as updater
+
+    try:
+        release = updater.check_for_update(__version__)
+    except updater.UpdateError as exc:
+        print(f"Vérification impossible : {exc}", file=sys.stderr)
+        return 2
+    if release is None:
+        print(f"Veldra Upload {__version__} est à jour.")
+        return 0
+
+    print(f"Nouvelle version disponible : {release.version} (installée : {__version__})")
+    print(f"Notes : {release.page_url}")
+    if not install:
+        print("Pour l'installer : veldra-upload --mise-a-jour")
+        return 0
+    if not updater.is_frozen():
+        print(f"Depuis les sources, téléchargez la nouvelle version sur {release.page_url}")
+        return 0
+
+    if not assume_yes:
+        if not sys.stdin or not sys.stdin.isatty():
+            print("Mise à jour refusée sans confirmation : ajoutez --oui.", file=sys.stderr)
+            return 3
+        answer = input(f"Installer la version {release.version} ? Tapez « oui » : ").strip().lower()
+        if answer not in ("oui", "o", "yes", "y"):
+            print("Mise à jour annulée.")
+            return 3
+
+    try:
+        target = updater.update_executable(release)
+    except (updater.UpdateError, OSError) as exc:
+        print(f"Mise à jour impossible : {exc}", file=sys.stderr)
+        return 1
+    print(f"Version {release.version} installée (empreinte SHA-256 vérifiée) : {target}")
+    return 0
+
+
 def entrypoint() -> None:
     """Point d'entrée des exécutables : sans argument, ouvre l'interface."""
     argv = sys.argv[1:]
+    if getattr(sys, "frozen", False):
+        try:
+            import veldra_update
+
+            veldra_update.cleanup_old_binary()
+        except Exception:  # noqa: BLE001 - jamais bloquant
+            pass
     if not argv and getattr(sys, "frozen", False):
         argv = ["--gui"]
     try:

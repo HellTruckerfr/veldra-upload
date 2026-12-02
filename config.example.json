@@ -50,5 +50,6 @@
       "category": "logiciels"
     }
   ],
-  "attribute_rules": []
+  "attribute_rules": [],
+  "check_updates": true
 }

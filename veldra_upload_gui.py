@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Interface graphique de prévisualisation pour Veldra Upload.
+Interface graphique de Veldra Upload.
 
-Cette fenêtre est **strictement hors-ligne** :
-  - elle lit les .torrent sur le disque ;
-  - elle ne fait aucune requête réseau ;
-  - elle n'envoie aucun fichier.
+Sans connexion, la fenêtre est **hors-ligne** : elle lit les .torrent sur le
+disque et montre ce qui serait publié, sans aucune requête réseau.
 
-Elle sert à voir ce que le client d'upload en masse proposerait : titre,
-catégorie, taille, nombre de fichiers, caractère privé/public, info_hash.
-Le bouton « Exporter le CSV » produit un fichier réutilisable pour un import
-réel lancé ensuite, explicitement, en ligne de commande.
+Une fois l'utilisateur identifié (adresse du site + jeton personnel avec la
+portée « upload »), elle lit les catégories et attributs du site et peut
+publier les fichiers analysés. Chaque publication demande une confirmation
+explicite. Le jeton reste en mémoire : il n'est ni affiché, ni journalisé, ni
+écrit sur disque.
 
 Compatible Windows et Linux : Tkinter est fourni avec Python (sous Linux,
 installer `python3-tk` si nécessaire).
@@ -24,6 +23,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -36,10 +36,11 @@ from tkinter import filedialog, messagebox, ttk
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import veldra_upload as core  # noqa: E402
+import veldra_update as updater  # noqa: E402
 
-APP_TITLE = "Veldra Upload — prévisualisation hors-ligne"
-BANNER_TEXT = (
-    "MODE SIMULATION  ·  lecture locale uniquement  ·  aucun envoi  ·  aucune connexion au site"
+APP_TITLE = "Veldra Upload"
+BANNER_OFFLINE = (
+    "NON CONNECTÉ  ·  simulation uniquement  ·  rien n'est envoyé  ·  identifiez-vous pour publier"
 )
 
 
@@ -52,7 +53,7 @@ class UploadPreviewApp:
     ) -> None:
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1180x760")
+        self.root.geometry("1180x840")
         self.root.minsize(900, 560)
 
         self.config = self._load_gui_config()
@@ -70,6 +71,13 @@ class UploadPreviewApp:
 
         self.categories = core.OFFLINE_CATEGORY_IDS
         self.catalog = core.Catalog.offline_catalog()
+        self.connected = False
+        self.username = ""
+        self.publishing = False
+        self.stop_requested = threading.Event()
+        self.iid_by_item: dict[int, str] = {}
+        self.base_dir = self._base_dir()
+        self.state_path = self.base_dir / "state.json"
 
         self._build_style()
         self._build_menu()
@@ -85,6 +93,9 @@ class UploadPreviewApp:
             self.folder = Path(default_folder)
 
         self.root.after(100, self._pump)
+        self.updating = False
+        if self.config.check_updates:
+            self.root.after(1500, lambda: self.check_update(manual=False))
 
     # ------------------------------------------------------------------ UI
 
@@ -97,6 +108,7 @@ class UploadPreviewApp:
         style.configure("Title.TLabel", font=("DejaVu Sans", 15, "bold"))
         style.configure("Detail.TLabel", font=("DejaVu Sans", 10, "bold"))
         style.configure("Banner.TLabel", background="#23324a", foreground="#eaf2ff", padding=10)
+        style.configure("Live.TLabel", background="#7a2e0e", foreground="#fff4ed", padding=10)
         style.configure("Primary.TButton", font=("DejaVu Sans", 10, "bold"))
         style.configure("Treeview", rowheight=24)
         style.configure("Treeview.Heading", font=("DejaVu Sans", 10, "bold"))
@@ -106,7 +118,8 @@ class UploadPreviewApp:
 
         file_menu = tk.Menu(menubar, tearoff=0)
         file_menu.add_command(label="Choisir un dossier…", accelerator="Ctrl+O", command=self.choose_folder)
-        file_menu.add_command(label="Analyser (simulation)", accelerator="F5", command=self.start_scan)
+        file_menu.add_command(label="Analyser", accelerator="F5", command=self.start_scan)
+        file_menu.add_command(label="Publier…", command=self.start_publish)
         file_menu.add_command(label="Exporter le CSV…", accelerator="Ctrl+S", command=self.export_csv)
         file_menu.add_separator()
         file_menu.add_command(label="Quitter", accelerator="Ctrl+Q", command=self.root.destroy)
@@ -114,6 +127,7 @@ class UploadPreviewApp:
 
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="Mode d'emploi", command=self.show_help)
+        help_menu.add_command(label="Rechercher une mise à jour…", command=lambda: self.check_update(manual=True))
         help_menu.add_command(label="À propos", command=self.show_about)
         menubar.add_cascade(label="Aide", menu=help_menu)
 
@@ -133,11 +147,34 @@ class UploadPreviewApp:
         ttk.Label(header, text="Veldra Upload", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             header,
-            text="Analyse d'un dossier de .torrent avant publication — démonstration sans envoi.",
+            text="Publication en masse de fichiers .torrent sur Veldra.",
         ).pack(anchor="w", pady=(2, 8))
 
-        banner = ttk.Label(outer, text=BANNER_TEXT, style="Banner.TLabel", anchor="center")
-        banner.pack(fill="x", pady=(0, 10))
+        self.banner_var = tk.StringVar(value=BANNER_OFFLINE)
+        self.banner = ttk.Label(outer, textvariable=self.banner_var, style="Banner.TLabel", anchor="center")
+        self.banner.pack(fill="x", pady=(0, 10))
+
+        # Identification : adresse du site et jeton personnel (masqué).
+        account = ttk.Labelframe(outer, text="Compte Veldra", padding=(8, 6))
+        account.pack(fill="x", pady=(0, 8))
+        ttk.Label(account, text="Site :").pack(side="left")
+        self.site_var = tk.StringVar(value=self.config.base_url)
+        self.site_entry = ttk.Entry(account, textvariable=self.site_var, width=28)
+        self.site_entry.pack(side="left", padx=(6, 14))
+        ttk.Label(account, text="Jeton API :").pack(side="left")
+        # Prérempli depuis VELDRA_API_TOKEN ou config.json, toujours masqué.
+        self.token_var = tk.StringVar(value=self.config.token)
+        self.token_entry = ttk.Entry(account, textvariable=self.token_var, show="•", width=34)
+        self.token_entry.pack(side="left", padx=(6, 10))
+        self.connect_button = ttk.Button(
+            account, text="Se connecter", style="Primary.TButton", command=self.toggle_connection
+        )
+        self.connect_button.pack(side="left")
+        self.account_var = tk.StringVar(
+            value="Jeton : Réglages → Accès et API, portée « Publier des torrents »."
+        )
+        ttk.Label(account, textvariable=self.account_var).pack(side="left", padx=(12, 0))
+        self.token_entry.bind("<Return>", lambda _e: self.toggle_connection())
 
         # Dossier.
         folder_row = ttk.Frame(outer)
@@ -147,6 +184,17 @@ class UploadPreviewApp:
         self.folder_entry = ttk.Entry(folder_row, textvariable=self.folder_var)
         self.folder_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         ttk.Button(folder_row, text="Parcourir…", command=self.choose_folder).pack(side="left")
+
+        # CSV facultatif : titres, catégories, descriptions, attributs.
+        csv_row = ttk.Frame(outer)
+        csv_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(csv_row, text="CSV :", width=10).pack(side="left")
+        self.csv_var = tk.StringVar()
+        ttk.Entry(csv_row, textvariable=self.csv_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(csv_row, text="Choisir…", command=self.choose_csv).pack(side="left")
+        ttk.Label(csv_row, text="(facultatif : titre, catégorie, description, attributs)").pack(
+            side="left", padx=(8, 0)
+        )
 
         # Options.
         options = ttk.Frame(outer)
@@ -189,10 +237,23 @@ class UploadPreviewApp:
         )
         ttk.Label(options, text="(0 = tous)").pack(side="left", padx=(0, 18))
 
+        # Actions, sur leur propre ligne pour rester visibles.
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(0, 10))
+        options = actions
+
         self.scan_button = ttk.Button(
-            options, text="Analyser (simulation)", style="Primary.TButton", command=self.start_scan
+            options, text="Analyser", style="Primary.TButton", command=self.start_scan
         )
         self.scan_button.pack(side="left", padx=(0, 8))
+
+        self.publish_button = ttk.Button(
+            options, text="Publier…", style="Primary.TButton", command=self.start_publish, state="disabled"
+        )
+        self.publish_button.pack(side="left", padx=(0, 8))
+
+        self.stop_button = ttk.Button(options, text="Arrêter", command=self.stop_publish, state="disabled")
+        self.stop_button.pack(side="left", padx=(0, 8))
 
         self.export_button = ttk.Button(options, text="Exporter le CSV…", command=self.export_csv)
         self.export_button.pack(side="left")
@@ -214,7 +275,7 @@ class UploadPreviewApp:
             "files": ("Fichiers", 65),
             "kind": ("Type", 90),
             "hash": ("Info hash", 130),
-            "warning": ("Avertissement", 300),
+            "warning": ("État / avertissement", 300),
         }
         for key, (label, width) in headings.items():
             self.tree.heading(key, text=label)
@@ -223,6 +284,8 @@ class UploadPreviewApp:
         self.tree.tag_configure("error", foreground="#b42318")
         self.tree.tag_configure("invalid", foreground="#b42318", background="#fee4e2")
         self.tree.tag_configure("public", foreground="#1d4ed8")
+        self.tree.tag_configure("sent", foreground="#067647", background="#ecfdf3")
+        self.tree.tag_configure("failed", foreground="#b42318", background="#fef3f2")
 
         vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(table_frame, orient="horizontal", command=self.tree.xview)
@@ -277,13 +340,16 @@ class UploadPreviewApp:
         self.status_var = tk.StringVar(value="Prêt. Choisissez un dossier puis lancez l'analyse.")
         ttk.Label(outer, textvariable=self.status_var, anchor="w").pack(fill="x", pady=(8, 0))
 
-    def _load_gui_config(self) -> core.Config:
-        # Exécutable autonome : la configuration se trouve à côté du .exe, pas
-        # dans le dossier temporaire où il se décompresse.
+    @staticmethod
+    def _base_dir() -> Path:
+        # Exécutable autonome : la configuration et l'état se trouvent à côté
+        # du .exe, pas dans le dossier temporaire où il se décompresse.
         if getattr(sys, "frozen", False):
-            base = Path(sys.executable).resolve().parent
-        else:
-            base = Path(__file__).resolve().parent
+            return Path(sys.executable).resolve().parent
+        return Path(__file__).resolve().parent
+
+    def _load_gui_config(self) -> core.Config:
+        base = self._base_dir()
         for name in ("config.json", "config.example.json"):
             candidate = base / name
             if candidate.exists():
@@ -309,6 +375,277 @@ class UploadPreviewApp:
         if chosen:
             self.folder_var.set(chosen)
 
+    def choose_csv(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="CSV de réglages par fichier",
+            filetypes=[("CSV", "*.csv"), ("Tous les fichiers", "*.*")],
+        )
+        if chosen:
+            self.csv_var.set(chosen)
+
+    # ------------------------------------------------------- identification
+
+    def toggle_connection(self) -> None:
+        if self.publishing or self.scanning:
+            return
+        if self.connected:
+            self._disconnect()
+            return
+
+        site = self.site_var.get().strip()
+        token = self.token_var.get().strip()
+        if not token:
+            messagebox.showerror(
+                "Jeton manquant",
+                "Collez votre jeton API (Réglages → Accès et API, portée « Publier des torrents »).",
+            )
+            return
+        try:
+            site = core.validate_base_url(site)
+        except SystemExit as exc:
+            messagebox.showerror("Adresse refusée", str(exc))
+            return
+
+        self.connect_button.configure(state="disabled")
+        self.account_var.set("Connexion…")
+        threading.Thread(target=self._connect_worker, args=(site, token), daemon=True).start()
+
+    def _connect_worker(self, site: str, token: str) -> None:
+        config = core.Config(**{**self.config.__dict__})
+        config.base_url = site
+        config.token = token
+        try:
+            catalog = core.fetch_catalog(config)
+        except SystemExit as exc:
+            # Les messages d'erreur ne contiennent jamais le jeton.
+            self.queue.put(("connect_failed", str(exc)))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.queue.put(("connect_failed", f"Erreur inattendue : {exc.__class__.__name__}"))
+            return
+        username = ""
+        try:
+            status, payload = core._request("GET", site + "/api/v1/moi", token, config.timeout_seconds)
+            if status == 200:
+                data = core._error_payload(payload)
+                username = str(data.get("username") or "")
+        except core.TransportError:
+            pass
+        self.queue.put(("connected", (site, token, catalog, username)))
+
+    def _on_connected(self, site: str, token: str, catalog: core.Catalog, username: str) -> None:
+        self.config.base_url = site
+        self.config.token = token
+        self.catalog = catalog
+        self.connected = True
+        self.username = username
+        who = f" ({username})" if username else ""
+        self.account_var.set(f"Connecté{who} — {len(catalog.categories)} catégorie(s).")
+        self.banner_var.set(
+            f"CONNECTÉ à {site}{who}  ·  « Publier… » envoie réellement, après confirmation"
+        )
+        self.banner.configure(style="Live.TLabel")
+        self.connect_button.configure(text="Se déconnecter", state="normal")
+        self.site_entry.configure(state="disabled")
+        self.token_entry.configure(state="disabled")
+        slugs = sorted(c.slug for c in catalog.categories.values() if c.slug and c.can_upload)
+        self.category_box.configure(values=["Auto (règles)"] + slugs)
+        if self.category_var.get() not in slugs:
+            self.category_var.set("Auto (règles)")
+        self.log_line(f"Connecté à {site}{who}.")
+        if self.rows and self.folder:
+            self.log_line("Nouvelle analyse avec les catégories et attributs du site…")
+            self.start_scan()
+        self._refresh_buttons()
+
+    def _disconnect(self) -> None:
+        self.connected = False
+        self.username = ""
+        self.config.token = ""
+        self.token_var.set("")
+        self.catalog = core.Catalog.offline_catalog()
+        self.account_var.set("Déconnecté. Le jeton a été effacé de la fenêtre.")
+        self.banner_var.set(BANNER_OFFLINE)
+        self.banner.configure(style="Banner.TLabel")
+        self.connect_button.configure(text="Se connecter")
+        self.site_entry.configure(state="normal")
+        self.token_entry.configure(state="normal")
+        self.category_box.configure(values=["Auto (règles)"] + sorted(self.categories))
+        self.log_line("Déconnecté.")
+        self._refresh_buttons()
+
+    # --------------------------------------------------------- mise à jour
+
+    def check_update(self, manual: bool) -> None:
+        if self.updating:
+            return
+        if manual:
+            self.status_var.set("Recherche d'une mise à jour…")
+        threading.Thread(target=self._check_update_worker, args=(manual,), daemon=True).start()
+
+    def _check_update_worker(self, manual: bool) -> None:
+        try:
+            release = updater.check_for_update(core.__version__)
+        except updater.UpdateError as exc:
+            if manual:
+                self.queue.put(("update_error", f"Vérification impossible : {exc}"))
+            return
+        except Exception as exc:  # noqa: BLE001
+            if manual:
+                self.queue.put(("update_error", f"Vérification impossible : {exc.__class__.__name__}"))
+            return
+        self.queue.put(("update_result", (release, manual)))
+
+    def _on_update_result(self, release: Optional["updater.ReleaseInfo"], manual: bool) -> None:
+        if release is None:
+            if manual:
+                self.status_var.set(f"Veldra Upload {core.__version__} est à jour.")
+                messagebox.showinfo("Mise à jour", f"Vous avez la dernière version ({core.__version__}).")
+            return
+
+        self.log_line(f"Nouvelle version disponible : {release.version} — {release.page_url}")
+        if not updater.is_frozen():
+            messagebox.showinfo(
+                "Nouvelle version",
+                f"La version {release.version} est disponible (vous avez {core.__version__}).\n\n"
+                f"Téléchargez-la sur :\n{release.page_url}",
+            )
+            return
+        if self.publishing:
+            self.log_line("Mise à jour reportée : une publication est en cours.")
+            return
+
+        accepted = messagebox.askyesno(
+            "Nouvelle version",
+            f"La version {release.version} de Veldra Upload est disponible "
+            f"(vous avez {core.__version__}).\n\n"
+            "La télécharger depuis GitHub et l'installer maintenant ?\n"
+            "Son empreinte SHA-256 sera vérifiée avant remplacement.",
+        )
+        if not accepted:
+            self.log_line("Mise à jour refusée.")
+            return
+
+        self.updating = True
+        self.status_var.set("Téléchargement de la mise à jour…")
+        threading.Thread(target=self._update_worker, args=(release,), daemon=True).start()
+
+    def _update_worker(self, release: "updater.ReleaseInfo") -> None:
+        def progress(received: int, total: int) -> None:
+            if total:
+                self.queue.put(("update_progress", f"Téléchargement… {received * 100 // total} %"))
+
+        try:
+            target = updater.update_executable(release, progress)
+        except (updater.UpdateError, OSError) as exc:
+            self.queue.put(("update_error", f"Mise à jour impossible : {exc}"))
+            return
+        self.queue.put(("update_installed", (release, target)))
+
+    def _on_update_installed(self, release: "updater.ReleaseInfo", target: Path) -> None:
+        self.updating = False
+        self.log_line(f"Version {release.version} installée (empreinte vérifiée).")
+        self.status_var.set(f"Version {release.version} installée.")
+        if messagebox.askyesno(
+            "Mise à jour installée",
+            f"La version {release.version} est installée.\nRedémarrer Veldra Upload maintenant ?",
+        ):
+            self.root.destroy()
+            updater.restart(target, [])
+
+    def _refresh_buttons(self) -> None:
+        busy = self.scanning or self.publishing
+        self.scan_button.configure(state="disabled" if busy else "normal")
+        self.export_button.configure(state="disabled" if busy else "normal")
+        can_publish = self.connected and not busy and any(self._sendable(row) for row in self.rows)
+        self.publish_button.configure(state="normal" if can_publish else "disabled")
+        self.stop_button.configure(state="normal" if self.publishing else "disabled")
+        self.connect_button.configure(state="disabled" if busy else "normal")
+
+    # ----------------------------------------------------------- publication
+
+    def _sendable(self, item: core.PreviewItem) -> bool:
+        return item.meta is not None and item.error is None and item.category_id is not None
+
+    def start_publish(self) -> None:
+        if not self.connected or self.publishing or self.scanning:
+            return
+        try:
+            state = core.load_state(self.state_path)
+        except SystemExit as exc:
+            messagebox.showerror("État de reprise illisible", str(exc))
+            return
+        uploads = state["uploads"]
+
+        candidates = [row for row in self.rows if self._sendable(row)]
+        already = [row for row in candidates if row.meta.info_hash in uploads]  # type: ignore[union-attr]
+        to_send = [row for row in candidates if row.meta.info_hash not in uploads]  # type: ignore[union-attr]
+        if not to_send:
+            messagebox.showinfo(
+                "Rien à publier",
+                "Aucun fichier valide à publier"
+                + (f" ({len(already)} déjà traité(s) d'après state.json)." if already else "."),
+            )
+            return
+
+        blocked = len(self.rows) - len(candidates)
+        who = f" avec le compte {self.username}" if self.username else ""
+        minutes = len(to_send) * max(self.config.delay_seconds, 0) / 60
+        confirmed = messagebox.askyesno(
+            "Confirmer la publication",
+            f"Publier {len(to_send)} torrent(s) sur {self.config.base_url}{who} ?\n\n"
+            "Les torrents seront visibles sur le site (ou envoyés en validation).\n"
+            + (f"{len(already)} fichier(s) déjà traité(s) seront ignorés.\n" if already else "")
+            + (f"{blocked} fichier(s) en erreur ne seront pas envoyés.\n" if blocked else "")
+            + f"Durée estimée : {minutes:.0f} min environ.",
+            icon="warning",
+            default="no",
+        )
+        if not confirmed:
+            self.log_line("Publication annulée : rien n'a été envoyé.")
+            return
+
+        report_path = self.base_dir / f"upload-report-{datetime.now():%Y%m%d-%H%M%S}.csv"
+        self.publishing = True
+        self.stop_requested.clear()
+        self._refresh_buttons()
+        self.log_line(f"Publication de {len(to_send)} fichier(s)… rapport : {report_path}")
+        threading.Thread(
+            target=self._publish_worker, args=(to_send, state, report_path), daemon=True
+        ).start()
+
+    def stop_publish(self) -> None:
+        if self.publishing:
+            self.stop_requested.set()
+            self.log_line("Arrêt demandé : le fichier en cours se termine, puis la publication s'arrête.")
+
+    def _publish_worker(self, items: list[core.PreviewItem], state: dict, report_path: Path) -> None:
+        counters: dict[str, int] = {}
+        report = core.Report(report_path)
+        try:
+            for index, item in enumerate(items, start=1):
+                if self.stop_requested.is_set():
+                    break
+                self.queue.put(("publish_progress", (index, len(items), item.path.name)))
+                result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
+                counters[result.counter] = counters.get(result.counter, 0) + 1
+                meta = item.meta
+                report.add(file=item.path, info_hash=meta.info_hash if meta else "", title=item.title,
+                           category=item.category_slug, status=result.report_status,
+                           http_status=result.http_status, id=result.torrent_id,
+                           message=result.message[:300])
+                self.queue.put(("published", (item, result)))
+                if result.paused and index < len(items):
+                    # Pause découpée pour réagir vite au bouton « Arrêter ».
+                    deadline = time.monotonic() + self.config.delay_seconds
+                    while time.monotonic() < deadline and not self.stop_requested.is_set():
+                        time.sleep(0.2)
+        except Exception as exc:  # noqa: BLE001
+            self.queue.put(("info", f"Erreur pendant la publication : {exc.__class__.__name__} : {exc}"))
+        finally:
+            report.close()
+            self.queue.put(("publish_done", (counters, report_path, self.stop_requested.is_set())))
+
     def start_scan(self) -> None:
         if self.scanning:
             return
@@ -320,11 +657,11 @@ class UploadPreviewApp:
 
         self.folder = folder
         self.scanning = True
-        self.scan_button.configure(state="disabled")
-        self.export_button.configure(state="disabled")
+        self._refresh_buttons()
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.item_by_iid.clear()
+        self.iid_by_item.clear()
         self._pending_rows.clear()
         self.detail_title_var.set("Analyse en cours…")
         self.detail_meta_var.set("")
@@ -348,9 +685,20 @@ class UploadPreviewApp:
             limit = 0
         recursive = bool(self.recursive_var.get())
 
+        overrides: dict = {}
+        csv_text = self.csv_var.get().strip()
+        if csv_text:
+            try:
+                overrides = core.load_csv_overrides(Path(csv_text))
+            except (SystemExit, OSError, UnicodeDecodeError) as exc:
+                messagebox.showerror("CSV illisible", str(exc))
+                self.scanning = False
+                self._refresh_buttons()
+                return
+
         worker = threading.Thread(
             target=self._scan_worker,
-            args=(folder, recursive, limit, forced, visibility),
+            args=(folder, recursive, limit, forced, visibility, overrides),
             daemon=True,
         )
         worker.start()
@@ -362,6 +710,7 @@ class UploadPreviewApp:
         limit: int,
         forced: Optional[str],
         visibility: str,
+        overrides: dict,
     ) -> None:
         try:
             files = core.discover_torrents(folder, recursive)
@@ -383,7 +732,7 @@ class UploadPreviewApp:
                     self.config,
                     torrent_path,
                     relative,
-                    {},
+                    overrides,
                     forced,
                     self.catalog,
                 )
@@ -420,18 +769,64 @@ class UploadPreviewApp:
                         f"Terminé : {done} inspecté(s), {filtered} filtré(s), "
                         f"{invalid} format(s) invalide(s), {errors} erreur(s)."
                     )
+                    ready = sum(1 for row in self.rows if self._sendable(row))
+                    hint = (
+                        f"{ready} prêt(s) à publier : cliquez sur « Publier… »."
+                        if self.connected
+                        else "aucun envoi effectué (identifiez-vous pour publier)."
+                    )
                     self.status_var.set(
-                        f"{done} inspecté(s) — {total} trouvé(s) — {filtered} filtré(s) — "
-                        f"{invalid} format(s) invalide(s) — {errors} erreur(s) — aucun envoi effectué."
+                        f"{done} inspecté(s) — {filtered} filtré(s) — "
+                        f"{invalid} format(s) invalide(s) — {errors} erreur(s) — {hint}"
                     )
                     self.scanning = False
-                    self.scan_button.configure(state="normal")
-                    self.export_button.configure(state="normal")
+                    self.detail_title_var.set("Sélectionnez une ligne…")
+                    self._refresh_buttons()
                 elif kind == "fatal":
                     self.log_line(f"Erreur : {payload}")
                     self.status_var.set("Erreur pendant l'analyse.")
                     self.scanning = False
-                    self.scan_button.configure(state="normal")
+                    self._refresh_buttons()
+                elif kind == "connect_failed":
+                    self.account_var.set("Échec de la connexion.")
+                    self.connect_button.configure(state="normal")
+                    self.log_line(f"Connexion refusée : {payload}")
+                    messagebox.showerror("Connexion impossible", str(payload))
+                elif kind == "update_result":
+                    self._on_update_result(*payload)
+                elif kind == "update_progress":
+                    self.status_var.set(str(payload))
+                elif kind == "update_error":
+                    self.updating = False
+                    self.log_line(str(payload))
+                    self.status_var.set(str(payload))
+                elif kind == "update_installed":
+                    self._on_update_installed(*payload)
+                elif kind == "connected":
+                    self._on_connected(*payload)
+                elif kind == "publish_progress":
+                    index, total, name = payload
+                    self.status_var.set(f"Publication {index}/{total} : {name}…")
+                elif kind == "published":
+                    item, result = payload
+                    self.log_line(f"  {item.path.name} : {result.label}")
+                    iid = self.iid_by_item.get(id(item))
+                    if iid and self.tree.exists(iid):
+                        self.tree.set(iid, "warning", result.label)
+                        ok = result.counter in ("sent", "pending", "probable")
+                        self.tree.item(iid, tags=("sent",) if ok else ("failed",))
+                elif kind == "publish_done":
+                    counters, report_path, stopped = payload
+                    labels = {"sent": "en ligne", "pending": "en attente de validation",
+                              "probable": "probablement publiés", "duplicate": "doublons", "failed": "échecs"}
+                    summary = ", ".join(
+                        f"{labels.get(key, key)} : {value}" for key, value in sorted(counters.items())
+                    ) or "aucun envoi"
+                    self.log_line(("Publication arrêtée" if stopped else "Publication terminée") + f" — {summary}.")
+                    self.log_line(f"Rapport : {report_path}")
+                    self.status_var.set(("Arrêté" if stopped else "Terminé") + f" — {summary}.")
+                    self.publishing = False
+                    self._refresh_buttons()
         except queue.Empty:
             pass
 
@@ -457,6 +852,7 @@ class UploadPreviewApp:
             )
             iid = self.tree.insert("", "end", values=values, tags=("invalid",))
             self.item_by_iid[iid] = item
+            self.iid_by_item[id(item)] = iid
             self.log_line(f"  ⚠ {item.path.name} : {item.error}")
             return
 
@@ -473,6 +869,7 @@ class UploadPreviewApp:
             )
             iid = self.tree.insert("", "end", values=values, tags=("error",))
             self.item_by_iid[iid] = item
+            self.iid_by_item[id(item)] = iid
             self.log_line(f"  ✗ {item.path.name} : {item.error}")
             return
 
@@ -489,6 +886,7 @@ class UploadPreviewApp:
         tags = () if meta.private else ("public",)
         iid = self.tree.insert("", "end", values=values, tags=tags)
         self.item_by_iid[iid] = item
+        self.iid_by_item[id(item)] = iid
 
     def _on_select(self, _event: object = None) -> None:
         selection = self.tree.selection()
@@ -528,6 +926,8 @@ class UploadPreviewApp:
                 if item.screenshots
                 else "captures : aucune"
             )
+            if item.attribute_labels:
+                extras.append(f"attributs : {', '.join(item.attribute_labels)}")
             if meta.announce:
                 extras.append(f"annonce : {meta.announce}")
             extras.append(f"fichier : {item.path}")
@@ -608,25 +1008,27 @@ class UploadPreviewApp:
             "1. Choisissez le dossier qui contient vos .torrent.\n"
             "2. Choisissez le type (tous, privés, publics), puis laissez\n"
             "   « Auto (règles) » ou imposez une catégorie.\n"
-            "3. Cliquez sur « Analyser (simulation) ».\n\n"
-            "Les lignes rouges signalent un format torrent invalide :\n"
-            "le fichier ne sera jamais publié et doit être corrigé.\n\n"
-            "Cette fenêtre ne se connecte à aucun serveur et n'envoie rien.\n"
-            "Le bouton « Exporter le CSV » produit un fichier réutilisable\n"
-            "pour un import réel, lancé ensuite en ligne de commande :\n\n"
-            "    veldra-upload --dir DOSSIER --csv apercu.csv --envoyer\n\n"
-            "L'import réel exige un jeton avec la portée « upload »\n"
-            "(Réglages → Accès et API) et l'activation de\n"
-            "API_TORRENT_SUBMISSION côté serveur.",
+            "3. Cliquez sur « Analyser » : rien n'est envoyé.\n\n"
+            "Pour publier :\n"
+            "4. Collez votre jeton API (Réglages → Accès et API, portée\n"
+            "   « Publier des torrents ») et cliquez sur « Se connecter ».\n"
+            "   L'analyse est relancée avec les catégories du site.\n"
+            "5. Cliquez sur « Publier… » et confirmez.\n\n"
+            "Les lignes rouges ne sont jamais publiées : format invalide,\n"
+            "catégorie, attribut obligatoire ou description manquants.\n"
+            "Un CSV facultatif permet de régler titre, catégorie,\n"
+            "description et attributs fichier par fichier.\n\n"
+            "Le jeton n'est ni affiché, ni enregistré. Les fichiers déjà\n"
+            "publiés sont notés dans state.json et ne sont pas renvoyés.",
         )
 
     def show_about(self) -> None:
         messagebox.showinfo(
             "À propos",
-            "Veldra Upload — prévisualisation hors-ligne\n\n"
+            f"Veldra Upload {core.__version__}\n\n"
             "Client d'upload en masse pour Veldra (API v1).\n"
-            "Cette interface est une démonstration : elle lit les .torrent\n"
-            "en local (bencode) et ne fait aucune requête réseau.\n\n"
+            "Sans connexion, la fenêtre ne fait aucune requête réseau.\n"
+            "Connectée, elle publie après confirmation explicite.\n\n"
             "Compatible Windows, Linux et macOS (Python 3.9+ et Tkinter).",
         )
 

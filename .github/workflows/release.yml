@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           pyinstaller --onefile --name veldra-upload \
-            --hidden-import veldra_upload_gui \
+            --hidden-import veldra_upload_gui --hidden-import veldra_update \
             --noconfirm veldra_upload.py
           mv "${{ matrix.built }}" "dist/${{ matrix.asset }}"
 

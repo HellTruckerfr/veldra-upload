@@ -6,10 +6,11 @@ catégorie, attributs, description, NFO et captures.
 
 - **Windows et Linux** : exécutables prêts à l'emploi dans les
   [Releases](../../releases), sans rien installer.
-- **Prudent par défaut** : sans option, le client **simule** et n'envoie rien.
-  La publication demande `--envoyer` puis une confirmation.
-- **Interface graphique** de prévisualisation (hors-ligne) et **ligne de
-  commande** pour l'import réel.
+- **Prudent par défaut** : sans identification, le client **simule** et
+  n'envoie rien. Chaque publication demande une confirmation.
+- **Fenêtre** avec identification par jeton API, et **ligne de commande**
+  pour les scripts.
+- **Mise à jour** depuis GitHub, avec votre accord et vérification SHA-256.
 - **Reprise** : un import interrompu reprend là où il s'était arrêté, sans
   publier deux fois.
 - Python 3.9+ et sa bibliothèque standard uniquement, aucune dépendance.
@@ -26,7 +27,8 @@ catégorie, attributs, description, NFO et captures.
 6. [Sécurité et fiabilité](#6-sécurité-et-fiabilité)
 7. [Rapport et état de reprise](#7-rapport-et-état-de-reprise)
 8. [Depuis les sources](#8-depuis-les-sources)
-9. [Publier une nouvelle version](#9-publier-une-nouvelle-version)
+9. [Mises à jour](#9-mises-à-jour)
+10. [Publier une nouvelle version](#10-publier-une-nouvelle-version)
 
 ---
 
@@ -129,6 +131,7 @@ Principales clés de `config.json` :
 | `timeout_seconds` | délai d'attente d'une réponse (90 s par défaut) |
 | `max_retries` | nouvelles tentatives sur erreur serveur ou délai dépassé |
 | `max_screenshots` | nombre maximal de captures jointes |
+| `check_updates` | recherche de mise à jour au lancement de la fenêtre (`true`) |
 | `team_id`, `is_freeleech`, `is_exclusive`, `show_uploader` | options d'envoi par défaut |
 
 `config.json`, `state.json` et les rapports sont exclus de Git
@@ -138,7 +141,7 @@ Principales clés de `config.json` :
 
 ## 4. Utiliser
 
-### Fenêtre de prévisualisation
+### Fenêtre (Windows et Linux)
 
 Double-cliquez sur l'exécutable, ou :
 
@@ -146,11 +149,22 @@ Double-cliquez sur l'exécutable, ou :
 veldra-upload --gui --dir ./torrents
 ```
 
-La fenêtre lit les `.torrent` en local et affiche, sans aucune connexion ni
-envoi : titre, catégorie, taille, type (privé, public, sans tracker),
-`info_hash`, description et fichiers joints. Les fichiers au format invalide
-sont en rouge. Le bouton **Exporter le CSV** produit un fichier réutilisable
-avec `--csv`.
+1. Choisissez le dossier de `.torrent` (et, si besoin, un CSV de réglages),
+   puis cliquez sur **Analyser** : la fenêtre affiche titre, catégorie,
+   taille, type (privé, public, sans tracker), attributs, description et
+   fichiers joints. Rien n'est envoyé.
+2. Pour publier, renseignez **Site** et **Jeton API** (portée « Publier des
+   torrents »), puis **Se connecter**. Le bandeau passe en rouge : la fenêtre
+   relit les catégories et attributs du site et relance l'analyse.
+3. Cliquez sur **Publier…** : une confirmation indique combien de torrents
+   partent, vers quel site et avec quel compte. Chaque ligne passe en vert
+   (publié) ou en rouge (échec), et **Arrêter** interrompt le lot proprement.
+
+Les lignes rouges ne sont jamais publiées (format invalide, catégorie,
+attribut obligatoire ou description manquants). Le jeton est masqué ; il
+n'est ni affiché, ni écrit dans le journal, ni enregistré sur disque, et
+**Se déconnecter** l'efface de la fenêtre. Les fichiers déjà publiés sont
+notés dans `state.json` (à côté de l'exécutable) et ne sont pas renvoyés.
 
 ### Ligne de commande
 
@@ -194,6 +208,7 @@ veldra-upload --dir ./torrents --private-only --category films --csv lot.csv --e
 | `--no-recursive` | ignore les sous-dossiers |
 | `--gui` | ouvre la fenêtre |
 | `--verbose` | détail des réponses d'erreur |
+| `--verifier-maj` / `--mise-a-jour` | cherche / installe une nouvelle version |
 
 Codes de sortie : `0` tout va bien, `1` au moins un échec ou un fichier
 invalide, `2` erreur de configuration, `3` envoi annulé (pas de confirmation),
@@ -374,14 +389,31 @@ Lanceurs de la fenêtre : `lancer-windows.bat`, `lancer-linux.sh`,
 
 ---
 
-## 9. Publier une nouvelle version
+## 9. Mises à jour
+
+Le logiciel se met à jour depuis les Releases GitHub de ce dépôt :
+
+- au lancement, la fenêtre regarde si une version plus récente est publiée
+  (désactivable avec `"check_updates": false` dans `config.json`) ; le menu
+  **Aide → Rechercher une mise à jour…** le fait à la demande ;
+- en ligne de commande : `veldra-upload --verifier-maj`, puis
+  `veldra-upload --mise-a-jour` pour installer.
+
+Rien n'est téléchargé ni remplacé sans votre accord. Le téléchargement se fait
+en https, uniquement depuis GitHub, et l'empreinte SHA-256 du fichier est
+comparée à `SHA256SUMS.txt` de la Release : si elle ne correspond pas, le
+fichier est supprimé et rien n'est remplacé. L'ancien exécutable est gardé
+(`.old`) jusqu'au lancement suivant. Depuis les sources, le client indique
+seulement la nouvelle version à télécharger.
+
+## 10. Publier une nouvelle version
 
 1. Mettre à jour `__version__` dans `veldra_upload.py`.
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.2.0
-   git push origin v1.2.0
+   git tag v1.3.0
+   git push origin v1.3.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux
