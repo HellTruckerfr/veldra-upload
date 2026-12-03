@@ -77,6 +77,28 @@ class LocalDataTests(SeedFixture):
         # Le dossier du contenu lui-même est aussi accepté.
         self.assertTrue(seed.verify_local_data(meta, self.data / "Serie.S01", "complet"))
 
+    def test_hybrid_padding_files_are_zeros_not_missing(self) -> None:
+        first = os.urandom(PIECE + 100)
+        pad = PIECE - 100  # aligne le fichier suivant sur une pièce
+        second = os.urandom(PIECE * 2 + 7)
+        folder = self.data / "Hybride"
+        folder.mkdir()
+        (folder / "A.mkv").write_bytes(first)
+        (folder / "B.mkv").write_bytes(second)
+        blob = first + bytes(pad) + second
+        entries = [
+            {b"length": len(first), b"path": [b"A.mkv"]},
+            {b"attr": b"p", b"length": pad, b"path": [b".pad", str(pad).encode()]},
+            {b"length": len(second), b"path": [b"B.mkv"]},
+        ]
+        info = {b"name": b"Hybride", b"piece length": PIECE, b"pieces": pieces_for(blob), b"files": entries,
+                b"meta version": 2}
+        path = self.torrents / "Hybride.torrent"
+        path.write_bytes(benc({b"announce": b"https://tracker.veldra.cc/announce", b"info": info}))
+        meta = core.read_torrent(path)
+        self.assertEqual(meta.file_count, 2)
+        self.assertIn("toutes les pièces", seed.verify_local_data(meta, self.data, "complet"))
+
     def test_missing_file_is_refused(self) -> None:
         meta = core.read_torrent(self.single(b"x" * 1000))
         (self.data / "Film.mkv").unlink()

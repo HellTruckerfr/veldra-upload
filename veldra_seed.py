@@ -75,17 +75,24 @@ def _content_root(meta: Any, data_dir: Path) -> Path:
     return candidate
 
 
-def _file_paths(meta: Any, data_dir: Path) -> list[tuple[Path, int]]:
+def _file_paths(meta: Any, data_dir: Path) -> list[tuple[Optional[Path], int]]:
+    """Chemins sur le disque ; None pour un fichier de remplissage (zéros)."""
     root = _content_root(meta, data_dir)
     if not meta.multi_file:
         return [(root, meta.files[0][1])]
-    return [(root.joinpath(*segments), length) for segments, length in meta.files]
+    pads = getattr(meta, "pad_indices", frozenset())
+    return [
+        (None if index in pads else root.joinpath(*segments), length)
+        for index, (segments, length) in enumerate(meta.files)
+    ]
 
 
-def _check_sizes(files: list[tuple[Path, int]]) -> None:
+def _check_sizes(files: list[tuple[Optional[Path], int]]) -> None:
     missing: list[str] = []
     wrong: list[str] = []
     for path, length in files:
+        if path is None:
+            continue
         try:
             info = path.stat()
         except OSError:
@@ -110,7 +117,7 @@ def _piece_indices(count: int, mode: str) -> list[int]:
     return sorted({round(i * step) for i in range(SAMPLE_PIECES)})
 
 
-def _read_span(files: list[tuple[Path, int]], offset: int, length: int, handles: dict) -> bytes:
+def _read_span(files: list[tuple[Optional[Path], int]], offset: int, length: int, handles: dict) -> bytes:
     """Lit `length` octets à la position `offset` du contenu concaténé."""
     chunks: list[bytes] = []
     position = 0
@@ -121,11 +128,14 @@ def _read_span(files: list[tuple[Path, int]], offset: int, length: int, handles:
         if offset < end and size > 0:
             start_in_file = max(0, offset - position)
             take = min(size - start_in_file, length)
-            handle = handles.get(path)
-            if handle is None:
-                handle = handles[path] = path.open("rb")
-            handle.seek(start_in_file)
-            data = handle.read(take)
+            if path is None:
+                data = bytes(take)  # remplissage BEP 47 : des zéros
+            else:
+                handle = handles.get(path)
+                if handle is None:
+                    handle = handles[path] = path.open("rb")
+                handle.seek(start_in_file)
+                data = handle.read(take)
             chunks.append(data)
             offset += take
             length -= take

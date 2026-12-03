@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import queue
 import sys
 import threading
@@ -37,6 +38,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import veldra_upload as core  # noqa: E402
 import veldra_update as updater  # noqa: E402
+import veldra_prefs as prefs_store  # noqa: E402
+import veldra_create as creator  # noqa: E402
 
 APP_TITLE = "Veldra Upload"
 BANNER_OFFLINE = (
@@ -82,6 +85,13 @@ class UploadPreviewApp:
         self.base_dir = self._base_dir()
         self.state_path = self.base_dir / "state.json"
 
+        # Préférences de l'utilisateur : derniers dossiers, modes, corrections
+        # manuelles (par info_hash) et règles apprises dans la fenêtre.
+        self.prefs = prefs_store.load_preferences()
+        self.manual: dict[str, dict[str, str]] = dict(self.prefs.get("manual") or {})
+        learned = [r for r in self.prefs.get("attribute_rules") or [] if isinstance(r, dict)]
+        self.config.attribute_rules = learned + list(self.config.attribute_rules)
+
         self._build_style()
         self._build_menu()
         self._build_widgets()
@@ -91,14 +101,74 @@ class UploadPreviewApp:
             if initial_dir and Path(initial_dir).is_dir()
             else os.environ.get("VELDRA_UPLOAD_DIR", "")
         )
-        self.folder_var.set(default_folder)
-        if default_folder:
-            self.folder = Path(default_folder)
+        self.folder_var.set(default_folder or self.prefs.get("folder", ""))
+        if self.folder_var.get():
+            self.folder = Path(self.folder_var.get())
+        self._apply_preferences()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.root.after(100, self._pump)
         self.updating = False
         if self.config.check_updates:
             self.root.after(1500, lambda: self.check_update(manual=False))
+        if self.auto_connect_var.get() and self.token_var.get().strip():
+            self.root.after(400, self.toggle_connection)
+
+    # ---------------------------------------------------------- préférences
+
+    def _apply_preferences(self) -> None:
+        p = self.prefs
+        for key, var in (("site", self.site_var), ("data_dir", self.data_var), ("csv", self.csv_var)):
+            if p.get(key):
+                var.set(str(p[key]))
+        for key, var, allowed in (
+            ("seed_label", self.seed_var, list(self.seed_labels)),
+            ("tmdb_label", self.tmdb_mode_var, list(core.tmdb.MODE_LABELS.values())),
+            ("visibility_label", self.visibility_var, ["Tous", "Privés uniquement", "Publics uniquement"]),
+        ):
+            if p.get(key) in allowed:
+                var.set(p[key])
+        if isinstance(p.get("recursive"), bool):
+            self.recursive_var.set(p["recursive"])
+        if isinstance(p.get("limit"), int):
+            self.limit_var.set(p["limit"])
+        self.remember_token_var.set(bool(p.get("remember_token")))
+        self.auto_connect_var.set(bool(p.get("auto_connect")))
+        if self.remember_token_var.get() and not self.token_var.get():
+            self.token_var.set(prefs_store.load_secret("api_token"))
+        if p.get("remember_tmdb"):
+            self.tmdb_remember_var.set(True)
+            if not self.tmdb_key_var.get():
+                self.tmdb_key_var.set(prefs_store.load_secret("tmdb_key"))
+        self._on_tmdb_mode(silent=True)
+
+    def save_preferences(self) -> None:
+        self.prefs.update({
+            "site": self.site_var.get().strip(),
+            "folder": self.folder_var.get().strip(),
+            "data_dir": self.data_var.get().strip(),
+            "csv": self.csv_var.get().strip(),
+            "seed_label": self.seed_var.get(),
+            "tmdb_label": self.tmdb_mode_var.get(),
+            "visibility_label": self.visibility_var.get(),
+            "recursive": bool(self.recursive_var.get()),
+            "remember_token": bool(self.remember_token_var.get()),
+            "auto_connect": bool(self.auto_connect_var.get()),
+            "remember_tmdb": bool(self.tmdb_remember_var.get()),
+            "manual": self.manual,
+        })
+        try:
+            self.prefs["limit"] = int(self.limit_var.get())
+        except (TypeError, ValueError, tk.TclError):
+            pass
+        try:
+            prefs_store.save_preferences(self.prefs)
+        except OSError as exc:
+            self.log_line(f"Préférences non enregistrées : {exc.__class__.__name__}")
+
+    def on_close(self) -> None:
+        self.save_preferences()
+        self.root.destroy()
 
     # ------------------------------------------------------------------ UI
 
@@ -125,7 +195,9 @@ class UploadPreviewApp:
         file_menu.add_command(label="Publier…", command=self.start_publish)
         file_menu.add_command(label="Exporter le CSV…", accelerator="Ctrl+S", command=self.export_csv)
         file_menu.add_separator()
-        file_menu.add_command(label="Quitter", accelerator="Ctrl+Q", command=self.root.destroy)
+        file_menu.add_command(label="Créer des .torrent…", command=self.open_create_dialog)
+        file_menu.add_separator()
+        file_menu.add_command(label="Quitter", accelerator="Ctrl+Q", command=self.on_close)
         menubar.add_cascade(label="Fichier", menu=file_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
@@ -139,7 +211,7 @@ class UploadPreviewApp:
         self.root.bind("<Control-o>", lambda _e: self.choose_folder())
         self.root.bind("<F5>", lambda _e: self.start_scan())
         self.root.bind("<Control-s>", lambda _e: self.export_csv())
-        self.root.bind("<Control-q>", lambda _e: self.root.destroy())
+        self.root.bind("<Control-q>", lambda _e: self.on_close())
 
     def _build_widgets(self) -> None:
         outer = ttk.Frame(self.root, padding=(14, 10, 14, 10))
@@ -158,8 +230,10 @@ class UploadPreviewApp:
         self.banner.pack(fill="x", pady=(0, 10))
 
         # Identification : adresse du site et jeton personnel (masqué).
-        account = ttk.Labelframe(outer, text="Compte Veldra", padding=(8, 6))
-        account.pack(fill="x", pady=(0, 8))
+        account_box = ttk.Labelframe(outer, text="Compte Veldra", padding=(8, 6))
+        account_box.pack(fill="x", pady=(0, 8))
+        account = ttk.Frame(account_box)
+        account.pack(fill="x")
         ttk.Label(account, text="Site :").pack(side="left")
         self.site_var = tk.StringVar(value=self.config.base_url)
         self.site_entry = ttk.Entry(account, textvariable=self.site_var, width=28)
@@ -178,6 +252,18 @@ class UploadPreviewApp:
         )
         ttk.Label(account, textvariable=self.account_var).pack(side="left", padx=(12, 0))
         self.token_entry.bind("<Return>", lambda _e: self.toggle_connection())
+        account2 = ttk.Frame(account_box)
+        account2.pack(fill="x", pady=(4, 0))
+        self.remember_token_var = tk.BooleanVar(value=False)
+        self.auto_connect_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            account2, text=f"Mémoriser le jeton ({prefs_store.storage_label()})",
+            variable=self.remember_token_var, command=self._on_remember_token,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            account2, text="Se connecter automatiquement au démarrage", variable=self.auto_connect_var,
+            command=self.save_preferences,
+        ).pack(side="left", padx=(18, 0))
 
         # Dossier.
         folder_row = ttk.Frame(outer)
@@ -305,6 +391,10 @@ class UploadPreviewApp:
 
         self.export_button = ttk.Button(options, text="Exporter le CSV…", command=self.export_csv)
         self.export_button.pack(side="left")
+        ttk.Button(options, text="Créer des .torrent…", command=self.open_create_dialog).pack(side="left", padx=(8, 0))
+        ttk.Label(options, text="Double-clic sur une ligne : corriger titre, catégorie et attributs.").pack(
+            side="left", padx=(14, 0)
+        )
 
         # Tableau + panneau de détail.
         split = ttk.Panedwindow(outer, orient="horizontal")
@@ -313,12 +403,13 @@ class UploadPreviewApp:
         table_frame = ttk.Frame(split)
         split.add(table_frame, weight=4)
 
-        columns = ("file", "title", "category", "size", "files", "kind", "hash", "warning")
+        columns = ("file", "title", "category", "attrs", "size", "files", "kind", "hash", "warning")
         self.tree = ttk.Treeview(table_frame, columns=columns, show="headings")
         headings = {
             "file": ("Fichier", 260),
             "title": ("Titre proposé", 240),
             "category": ("Catégorie", 110),
+            "attrs": ("Attributs", 220),
             "size": ("Taille", 90),
             "files": ("Fichiers", 65),
             "kind": ("Type", 90),
@@ -374,6 +465,8 @@ class UploadPreviewApp:
         )
 
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Double-1>", self.edit_selected)
+        self.tree.bind("<Return>", self.edit_selected)
 
         # Journal.
         log_frame = ttk.Labelframe(outer, text="Journal", padding=6)
@@ -427,18 +520,19 @@ class UploadPreviewApp:
         label = self.tmdb_mode_var.get()
         return next((mode for mode, text in core.tmdb.MODE_LABELS.items() if text == label), "off")
 
-    def _on_tmdb_mode(self, _event: object = None) -> None:
+    def _on_tmdb_mode(self, _event: object = None, silent: bool = False) -> None:
         mode = self._tmdb_mode()
         if mode == "own":
             self.tmdb_hint_var.set("Clé gratuite : themoviedb.org → Paramètres → API.")
         elif mode == "site":
             self.tmdb_hint_var.set("Plus lent : une recherche par torrent.")
-            messagebox.showinfo(
+            if not silent:
+                messagebox.showinfo(
                 "Le site interroge TMDB",
-                "Le site va chercher la fiche TMDB de chaque torrent avec sa propre clé\n"
-                "(vous ne la voyez jamais) et remplir l'affiche, la description, etc.\n\n"
-                "L'envoi sera plus long : chaque torrent est interrogé un par un.",
-            )
+                    "Le site va chercher la fiche TMDB de chaque torrent avec sa propre clé\n"
+                    "(vous ne la voyez jamais) et remplir l'affiche, la description, etc.\n\n"
+                    "L'envoi sera plus long : chaque torrent est interrogé un par un.",
+                )
         else:
             self.tmdb_hint_var.set("")
 
@@ -453,13 +547,24 @@ class UploadPreviewApp:
             messagebox.showerror("Clé TMDB manquante", "Collez votre clé TMDB, ou choisissez un autre mode.")
             return False, None
         try:
+            core.tmdb.forget_key(self._base_dir())  # ancien emplacement (1.5–1.7)
             if self.tmdb_remember_var.get():
-                core.tmdb.save_key(self._base_dir(), key)
+                prefs_store.store_secret("tmdb_key", key)
             else:
-                core.tmdb.forget_key(self._base_dir())
+                prefs_store.delete_secret("tmdb_key")
         except OSError as exc:
             self.log_line(f"Clé TMDB non mémorisée : {exc.__class__.__name__}")
         return True, core.tmdb.TmdbClient(key, self.config.tmdb_language)
+
+    def _on_remember_token(self) -> None:
+        if not self.remember_token_var.get():
+            prefs_store.delete_secret("api_token")
+            self.auto_connect_var.set(False)
+            self.log_line("Jeton oublié sur cet ordinateur.")
+        elif self.connected and self.config.token:
+            prefs_store.store_secret("api_token", self.config.token)
+            self.log_line(f"Jeton mémorisé ({prefs_store.storage_label()}).")
+        self.save_preferences()
 
     def choose_data_dir(self) -> None:
         chosen = filedialog.askdirectory(
@@ -551,6 +656,14 @@ class UploadPreviewApp:
         if self.category_var.get() not in slugs:
             self.category_var.set("Auto (règles)")
         self.log_line(f"Connecté à {site}{who}{role}.")
+        try:
+            if self.remember_token_var.get():
+                prefs_store.store_secret("api_token", token)
+            else:
+                prefs_store.delete_secret("api_token")
+        except (OSError, ValueError) as exc:
+            self.log_line(f"Jeton non mémorisé : {exc.__class__.__name__}")
+        self.save_preferences()
         if self.upload_blocked:
             self.log_line("⚠ " + self.upload_blocked.replace("\n", " "))
             messagebox.showwarning("Publication impossible pour l'instant", self.upload_blocked)
@@ -848,6 +961,8 @@ class UploadPreviewApp:
             self._refresh_buttons()
             return
         self.seeding = seeding
+        self.config.data_dir = data_text or None
+        self.save_preferences()
         ok, tmdb_client = self._tmdb_client_for_scan()
         if not ok:
             self.scanning = False
@@ -897,6 +1012,11 @@ class UploadPreviewApp:
                     forced,
                     self.catalog,
                 )
+                manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
+                if manual:
+                    merged = dict(overrides)
+                    merged[relative.as_posix()] = {**(core.find_override(relative, overrides) or {}), **manual}
+                    item = core.build_preview(self.config, torrent_path, relative, merged, None, self.catalog)
 
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
@@ -1003,58 +1123,103 @@ class UploadPreviewApp:
         except tk.TclError:
             pass
 
-    def _insert_row(self, item: core.PreviewItem) -> None:
-        self.rows.append(item)
+    def _row_display(self, item: core.PreviewItem) -> tuple[tuple, tuple]:
         meta = item.meta
-
+        attrs_text = ", ".join(label.split(" : ", 1)[-1] for label in item.attribute_labels)
         if item.invalid_format:
-            values = (
-                item.path.name,
-                "",
-                "⚠ format invalide",
-                "",
-                "",
-                "",
-                "",
-                item.error or "",
-            )
-            iid = self.tree.insert("", "end", values=values, tags=("invalid",))
-            self.item_by_iid[iid] = item
-            self.iid_by_item[id(item)] = iid
-            self.log_line(f"  ⚠ {item.path.name} : {item.error}")
-            return
-
+            return (item.path.name, "", "⚠ format invalide", "", "", "", "", "", item.error or ""), ("invalid",)
         if item.error or meta is None:
             values = (
-                item.path.name,
-                "",
-                "⚠ erreur",
-                "",
-                "",
-                "",
-                "",
-                item.error or "",
+                item.path.name, item.title, item.category_slug or "⚠ erreur", attrs_text,
+                core.human_size(meta.size) if meta else "", meta.file_count if meta else "",
+                meta.kind if meta else "", (meta.info_hash[:16] + "…") if meta else "",
+                (item.error or "") + ("  — double-clic pour corriger" if meta else ""),
             )
-            iid = self.tree.insert("", "end", values=values, tags=("error",))
-            self.item_by_iid[iid] = item
-            self.iid_by_item[id(item)] = iid
-            self.log_line(f"  ✗ {item.path.name} : {item.error}")
-            return
-
+            return values, ("error",)
         values = (
-            item.path.name,
-            item.title,
-            item.category_slug,
-            core.human_size(meta.size),
-            meta.file_count,
-            meta.kind,
-            meta.info_hash[:16] + "…",
-            "",
+            item.path.name, item.title, item.category_slug, attrs_text, core.human_size(meta.size),
+            meta.file_count, meta.kind, meta.info_hash[:16] + "…",
+            "corrigé à la main" if meta.info_hash in self.manual else "",
         )
-        tags = () if meta.private else ("public",)
+        return values, (() if meta.private else ("public",))
+
+    def _insert_row(self, item: core.PreviewItem) -> None:
+        self.rows.append(item)
+        values, tags = self._row_display(item)
         iid = self.tree.insert("", "end", values=values, tags=tags)
         self.item_by_iid[iid] = item
         self.iid_by_item[id(item)] = iid
+        if item.invalid_format:
+            self.log_line(f"  ⚠ {item.path.name} : {item.error}")
+        elif item.error:
+            self.log_line(f"  ✗ {item.path.name} : {item.error}")
+
+    def _replace_row(self, iid: str, old: core.PreviewItem, new: core.PreviewItem) -> None:
+        index = self.rows.index(old)
+        self.rows[index] = new
+        self.item_by_iid[iid] = new
+        self.iid_by_item.pop(id(old), None)
+        self.iid_by_item[id(new)] = iid
+        values, tags = self._row_display(new)
+        self.tree.item(iid, values=values, tags=tags)
+        self._on_select()
+        self._refresh_buttons()
+
+    # ------------------------------------------------------ correction manuelle
+
+    def edit_selected(self, _event: object = None) -> None:
+        selection = self.tree.selection()
+        if not selection or self.publishing or self.scanning:
+            return
+        iid = selection[0]
+        item = self.item_by_iid.get(iid)
+        if item is None or item.meta is None:
+            messagebox.showinfo("Correction impossible", "Ce fichier n'est pas un .torrent valide.")
+            return
+        AttributeEditor(self, iid, item)
+
+    def apply_manual(self, iid: str, item: core.PreviewItem, override: dict[str, str],
+                     rule_text: str, rule_values: list[str]) -> None:
+        assert item.meta is not None
+        self.manual[item.meta.info_hash] = override
+        if rule_text and rule_values:
+            pattern = "(?i)" + re.escape(rule_text)
+            learned = self.prefs.setdefault("attribute_rules", [])
+            for value in rule_values:
+                rule = {"pattern": pattern, "attribute": value}
+                if rule not in learned:
+                    learned.append(rule)
+                    self.config.attribute_rules.insert(0, dict(rule))
+            self.log_line(f"Règle mémorisée : titres contenant « {rule_text} » → {', '.join(rule_values)}")
+        self.save_preferences()
+
+        folder = self.folder or item.path.parent
+        try:
+            relative = item.path.relative_to(folder)
+        except ValueError:
+            relative = item.path
+        base = {}
+        csv_text = self.csv_var.get().strip()
+        if csv_text:
+            try:
+                base = core.load_csv_overrides(Path(csv_text))
+            except (SystemExit, OSError, UnicodeDecodeError):
+                base = {}
+        merged = dict(base)
+        merged[relative.as_posix()] = {**(core.find_override(relative, base) or {}), **override}
+        new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog)
+        core.apply_site_tmdb(new, self.config)
+        if item.seed_note and not new.error:
+            new.seed_note = item.seed_note
+        self._replace_row(iid, item, new)
+        self.log_line(f"Corrigé : {item.path.name}" + (f" — {new.error}" if new.error else ""))
+
+    # ------------------------------------------------------ création de .torrent
+
+    def open_create_dialog(self) -> None:
+        if self.publishing or self.scanning:
+            return
+        CreateDialog(self)
 
     def _on_select(self, _event: object = None) -> None:
         selection = self.tree.selection()
@@ -1115,6 +1280,19 @@ class UploadPreviewApp:
         self.detail_description.insert("1.0", shown)
         self.detail_description.configure(state="disabled")
 
+    def _attribute_tokens(self, item: core.PreviewItem) -> list[str]:
+        """Attributs sous la forme groupe:valeur, réutilisable dans un CSV."""
+        category = self.catalog.categories.get(item.category_id) if item.category_id is not None else None
+        tokens: list[str] = []
+        for value_id in item.attribute_ids:
+            for group in (category.groups if category else []):
+                if value_id in group.values:
+                    tokens.append(f"{group.slug}:{group.values[value_id][0]}")
+                    break
+            else:
+                tokens.append(str(value_id))
+        return tokens
+
     def export_csv(self) -> None:
         if not self.rows:
             messagebox.showinfo("Rien à exporter", "Lancez d'abord une analyse.")
@@ -1145,6 +1323,7 @@ class UploadPreviewApp:
                     "private",
                     "info_hash",
                     "error",
+                    "attributes",
                 ]
             )
             for item in self.rows:
@@ -1171,6 +1350,7 @@ class UploadPreviewApp:
                         "oui" if meta and meta.private else "non",
                         meta.info_hash if meta else "",
                         item.error or "",
+                        ",".join(self._attribute_tokens(item)),
                     ]
                 ))
 
@@ -1193,6 +1373,8 @@ class UploadPreviewApp:
             "5. Cliquez sur « Publier… » et confirmez.\n\n"
             "Les lignes rouges ne sont jamais publiées : format invalide,\n"
             "catégorie, attribut obligatoire ou description manquants.\n"
+            "Double-cliquez sur une ligne pour la corriger.\n"
+            "Fichier → Créer des .torrent… fabrique les .torrent.\n"
             "Un CSV facultatif permet de régler titre, catégorie,\n"
             "description et attributs fichier par fichier.\n\n"
             "Le jeton n'est ni affiché, ni enregistré. Les fichiers déjà\n"
@@ -1208,6 +1390,329 @@ class UploadPreviewApp:
             "Connectée, elle publie après confirmation explicite.\n\n"
             "Compatible Windows, Linux et macOS (Python 3.9+ et Tkinter).",
         )
+
+
+class AttributeEditor:
+    """Fenêtre de correction d'un fichier : titre, catégorie, attributs, description."""
+
+    NONE = "(aucun)"
+
+    def __init__(self, app: "UploadPreviewApp", iid: str, item: core.PreviewItem) -> None:
+        self.app = app
+        self.iid = iid
+        self.item = item
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"Corriger — {item.path.name}")
+        self.win.transient(app.root)
+        self.win.geometry("760x640")
+        frame = ttk.Frame(self.win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        if not app.connected:
+            ttk.Label(
+                frame, foreground="#b42318",
+                text="Connectez-vous pour voir les catégories et attributs réels du site.",
+            ).pack(anchor="w", pady=(0, 8))
+
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="Titre :", width=12).pack(side="left")
+        self.title_var = tk.StringVar(value=item.title)
+        ttk.Entry(row, textvariable=self.title_var).pack(side="left", fill="x", expand=True)
+
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="Catégorie :", width=12).pack(side="left")
+        self.categories = {
+            f"{c.name} ({c.slug})": c for c in app.catalog.categories.values() if c.slug and c.can_upload
+        }
+        current = next((label for label, c in self.categories.items() if c.id == item.category_id), "")
+        self.category_var = tk.StringVar(value=current)
+        box = ttk.Combobox(row, textvariable=self.category_var, state="readonly", width=40,
+                           values=sorted(self.categories))
+        box.pack(side="left")
+        box.bind("<<ComboboxSelected>>", lambda _e: self._build_groups())
+
+        self.groups_frame = ttk.Labelframe(frame, text="Attributs", padding=8)
+        self.groups_frame.pack(fill="x", pady=(4, 6))
+        self.group_vars: list[tuple[core.AttributeGroup, object]] = []
+        self._build_groups()
+
+        ttk.Label(frame, text="Description (laisser telle quelle pour garder l'automatique) :").pack(anchor="w")
+        self.description = tk.Text(frame, height=8, wrap="word", font=("DejaVu Sans", 9))
+        self.description.pack(fill="both", expand=True, pady=(2, 6))
+        self.original_description = item.description
+        self.description.insert("1.0", item.description)
+
+        rule = ttk.Frame(frame)
+        rule.pack(fill="x", pady=(0, 8))
+        self.rule_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(rule, text="Appliquer ces attributs à l'avenir aux titres contenant :",
+                        variable=self.rule_var).pack(side="left")
+        self.rule_text = tk.StringVar(value="")
+        ttk.Entry(rule, textvariable=self.rule_text, width=24).pack(side="left", padx=(6, 0))
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Enregistrer", style="Primary.TButton", command=self.save).pack(side="right")
+        ttk.Button(buttons, text="Annuler", command=self.win.destroy).pack(side="right", padx=(0, 8))
+        if item.meta is not None and item.meta.info_hash in app.manual:
+            ttk.Button(buttons, text="Revenir à l'automatique", command=self.reset).pack(side="left")
+
+    def _category(self) -> Optional[core.Category]:
+        return self.categories.get(self.category_var.get())
+
+    def _build_groups(self) -> None:
+        for child in self.groups_frame.winfo_children():
+            child.destroy()
+        self.group_vars = []
+        category = self._category()
+        if category is None or not category.groups:
+            ttk.Label(self.groups_frame, text="Aucun attribut pour cette catégorie.").pack(anchor="w")
+            return
+        chosen = set(self.item.attribute_ids)
+        for group in category.groups:
+            row = ttk.Frame(self.groups_frame)
+            row.pack(fill="x", pady=2)
+            label = group.label + (" *" if group.required else "")
+            ttk.Label(row, text=label, width=18).pack(side="left", anchor="n")
+            if group.multiple:
+                inner = ttk.Frame(row)
+                inner.pack(side="left", fill="x", expand=True)
+                checks = []
+                for index, (value_id, (_slug, name)) in enumerate(group.values.items()):
+                    var = tk.BooleanVar(value=value_id in chosen)
+                    ttk.Checkbutton(inner, text=name, variable=var).grid(row=index // 6, column=index % 6, sticky="w")
+                    checks.append((value_id, var))
+                self.group_vars.append((group, checks))
+            else:
+                names = {name: value_id for value_id, (_slug, name) in group.values.items()}
+                current = next((name for name, vid in names.items() if vid in chosen), self.NONE)
+                var = tk.StringVar(value=current)
+                ttk.Combobox(row, textvariable=var, state="readonly", width=30,
+                             values=[self.NONE, *names]).pack(side="left")
+                self.group_vars.append((group, (names, var)))
+        ttk.Label(self.groups_frame, text="* obligatoire").pack(anchor="w", pady=(4, 0))
+
+    def _selected_tokens(self) -> list[str]:
+        tokens: list[str] = []
+        for group, widgets in self.group_vars:
+            if group.multiple:
+                for value_id, var in widgets:  # type: ignore[union-attr]
+                    if var.get():
+                        tokens.append(f"{group.slug}:{group.values[value_id][0]}")
+            else:
+                names, var = widgets  # type: ignore[misc]
+                name = var.get()
+                if name != self.NONE and name in names:
+                    tokens.append(f"{group.slug}:{group.values[names[name]][0]}")
+        return tokens
+
+    def save(self) -> None:
+        category = self._category()
+        override: dict[str, str] = {}
+        title = self.title_var.get().strip()
+        if title and title != self.item.title:
+            override["title"] = title
+        if category is not None:
+            override["category"] = category.slug
+        tokens = self._selected_tokens()
+        if tokens:
+            override["attributes"] = ",".join(tokens)
+        description = self.description.get("1.0", "end").strip()
+        if description and description != self.original_description.strip():
+            if len(description) < core.DESCRIPTION_MIN_LENGTH:
+                messagebox.showerror("Description trop courte",
+                                     f"Au moins {core.DESCRIPTION_MIN_LENGTH} caractères.", parent=self.win)
+                return
+            override["description"] = description
+        rule_text = self.rule_text.get().strip() if self.rule_var.get() else ""
+        self.win.destroy()
+        self.app.apply_manual(self.iid, self.item, override, rule_text, tokens)
+
+    def reset(self) -> None:
+        assert self.item.meta is not None
+        self.app.manual.pop(self.item.meta.info_hash, None)
+        self.win.destroy()
+        self.app.apply_manual(self.iid, self.item, {}, "", [])
+        self.app.manual.pop(self.item.meta.info_hash, None)
+        self.app.save_preferences()
+
+
+class CreateDialog:
+    """Création de .torrent à partir d'un fichier, d'un dossier, ou de chaque
+    élément d'un dossier."""
+
+    def __init__(self, app: "UploadPreviewApp") -> None:
+        self.app = app
+        self.cancel = threading.Event()
+        self.win = tk.Toplevel(app.root)
+        self.win.title("Créer des .torrent")
+        self.win.transient(app.root)
+        self.win.geometry("760x360")
+        frame = ttk.Frame(self.win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Contenu :", width=14).pack(side="left")
+        self.source_var = tk.StringVar(value=app.data_var.get())
+        ttk.Entry(row, textvariable=self.source_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(row, text="Fichier…", command=self.pick_file).pack(side="left")
+        ttk.Button(row, text="Dossier…", command=self.pick_dir).pack(side="left", padx=(4, 0))
+
+        self.each_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame, text="Un .torrent pour chaque fichier ou sous-dossier de ce dossier",
+                        variable=self.each_var).pack(anchor="w", pady=4)
+
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Enregistrer dans :", width=14).pack(side="left")
+        self.output_var = tk.StringVar(value=app.folder_var.get())
+        ttk.Entry(row, textvariable=self.output_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(row, text="Choisir…", command=self.pick_output).pack(side="left")
+
+        self.private_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame, text="Torrent privé (recommandé pour Veldra)", variable=self.private_var).pack(
+            anchor="w", pady=4
+        )
+        account = getattr(app, "account", None)
+        self.announce = account.announce_urls[0] if account and account.announce_urls else ""
+        text = ("Adresse d'annonce : celle de votre compte (masquée)" if self.announce
+                else "Adresse d'annonce : aucune (connectez-vous pour utiliser celle de votre compte)")
+        ttk.Label(frame, text=text).pack(anchor="w", pady=4)
+
+        self.progress = ttk.Progressbar(frame, mode="determinate", maximum=1000)
+        self.progress.pack(fill="x", pady=(10, 4))
+        self.status = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=self.status).pack(anchor="w")
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(10, 0))
+        self.go = ttk.Button(buttons, text="Créer", style="Primary.TButton", command=self.start)
+        self.go.pack(side="right")
+        ttk.Button(buttons, text="Fermer", command=self.close).pack(side="right", padx=(0, 8))
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+    def pick_file(self) -> None:
+        chosen = filedialog.askopenfilename(parent=self.win, title="Fichier à partager")
+        if chosen:
+            self.source_var.set(chosen)
+
+    def pick_dir(self) -> None:
+        chosen = filedialog.askdirectory(parent=self.win, title="Dossier à partager")
+        if chosen:
+            self.source_var.set(chosen)
+
+    def pick_output(self) -> None:
+        chosen = filedialog.askdirectory(parent=self.win, title="Dossier des .torrent")
+        if chosen:
+            self.output_var.set(chosen)
+
+    def close(self) -> None:
+        if str(self.go["state"]) == "disabled":
+            self.cancel.set()  # création en cours : on l'interrompt
+        self.win.destroy()
+
+    def start(self) -> None:
+        source = Path(self.source_var.get().strip())
+        output = Path(self.output_var.get().strip()) if self.output_var.get().strip() else None
+        if not source.exists():
+            messagebox.showerror("Contenu introuvable", str(source), parent=self.win)
+            return
+        if output is None:
+            messagebox.showerror("Dossier manquant", "Choisissez où enregistrer les .torrent.", parent=self.win)
+            return
+        if self.each_var.get():
+            if not source.is_dir():
+                messagebox.showerror("Dossier attendu", "Cochez cette option avec un dossier.", parent=self.win)
+                return
+            sources = sorted(p for p in source.iterdir() if not p.name.startswith(".") and not p.is_symlink())
+        else:
+            sources = [source]
+        if not self.announce and not messagebox.askyesno(
+            "Sans adresse d'annonce",
+            "Vous n'êtes pas connecté : le .torrent n'aura pas d'adresse d'annonce.\nContinuer ?",
+            parent=self.win,
+        ):
+            return
+        self.go.configure(state="disabled")
+        # Les variables Tk ne se lisent que depuis le fil principal.
+        private = bool(self.private_var.get())
+        self.events: "queue.Queue[tuple]" = queue.Queue()
+        threading.Thread(target=self._worker, args=(sources, output, private), daemon=True).start()
+        self.win.after(100, self._poll)
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                if kind == "progress":
+                    self._show(*payload)
+                elif kind == "done":
+                    self._done(*payload)
+                    return
+        except queue.Empty:
+            pass
+        try:
+            self.win.after(100, self._poll)
+        except tk.TclError:
+            # Fenêtre fermée : on continue d'attendre la fin depuis la fenêtre principale.
+            self.app.root.after(100, self._poll)
+
+    def _worker(self, sources: list[Path], output: Path, private: bool) -> None:
+        made, errors = [], []
+        last = [0.0]
+        for index, source in enumerate(sources, start=1):
+            if self.cancel.is_set():
+                break
+
+            def progress(done: int, total: int, index=index, name=source.name) -> None:
+                now = time.monotonic()
+                if now - last[0] > 0.2 or done == total:
+                    last[0] = now
+                    self.events.put(("progress", (index, len(sources), name, done, total)))
+
+            try:
+                created = creator.create_torrent(
+                    source, output, self.announce, private=private,
+                    progress=progress, cancelled=self.cancel.is_set,
+                )
+                made.append(created)
+            except (creator.CreateError, OSError) as exc:
+                errors.append(f"{source.name} : {exc}")
+        self.events.put(("done", (made, errors, output, sources)))
+
+    def _show(self, index: int, count: int, name: str, done: int, total: int) -> None:
+        try:
+            self.progress["value"] = int(1000 * done / total) if total else 0
+            self.status.set(f"{index}/{count} — {name} : {core.human_size(done)} / {core.human_size(total)}")
+        except tk.TclError:
+            pass
+
+    def _done(self, made: list, errors: list[str], output: Path, sources: list[Path]) -> None:
+        for created in made:
+            self.app.log_line(f"Créé : {created.path.name} ({core.human_size(created.size)}, {created.pieces} pièces)")
+        for error in errors:
+            self.app.log_line(f"Non créé : {error}")
+        try:
+            self.go.configure(state="normal")
+            self.status.set(f"{len(made)} créé(s), {len(errors)} erreur(s).")
+        except tk.TclError:
+            pass
+        window_open = bool(self.win.winfo_exists())
+        if made and messagebox.askyesno(
+            "Torrents créés",
+            f"{len(made)} .torrent créé(s) dans :\n{output}\n\nLes analyser maintenant ?",
+            parent=self.win if window_open else self.app.root,
+        ):
+            self.app.folder_var.set(str(output))
+            parent = sources[0].parent if sources else None
+            if parent is not None and not self.app.data_var.get().strip():
+                self.app.data_var.set(str(parent))
+            if window_open:
+                self.win.destroy()
+            self.app.start_scan()
 
 
 def launch_gui(

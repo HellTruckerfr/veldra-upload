@@ -68,6 +68,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
+import veldra_attrs as attrs
 import veldra_seed as seed
 import veldra_tmdb as tmdb
 
@@ -75,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -252,6 +253,9 @@ class Config:
     qbittorrent_password: str = ""
     # Après l'envoi, demande au site combien de seeders voit le tracker.
     seeders_check_after_upload: bool = True
+    # Reconnaissance automatique des attributs (nom, NFO, MediaInfo).
+    auto_attributes: bool = True
+    use_mediainfo: bool = True
     # Fiches TMDB : off, own (clé personnelle) ou site (le site interroge TMDB).
     tmdb_mode: str = "off"
     tmdb_key: str = ""
@@ -480,6 +484,9 @@ class TorrentMeta:
     # Fichiers décrits (segments de chemin, taille) et empreintes des pièces :
     # servent à vérifier que les données sont bien présentes (seed).
     files: list[tuple[tuple[str, ...], int]] = field(default_factory=list, repr=False)
+    # Indices (dans `files`) des fichiers de remplissage BEP 47 : ils n'existent
+    # pas sur le disque, leur contenu est fait de zéros.
+    pad_indices: frozenset = field(default_factory=frozenset, repr=False)
     pieces: bytes = field(default=b"", repr=False)
     multi_file: bool = False
     root_name: str = ""
@@ -647,6 +654,18 @@ def _read_announce_urls(metainfo: dict[bytes, Any]) -> list[str]:
     return urls
 
 
+def _is_padding(entry: dict[bytes, Any], segments: tuple[str, ...]) -> bool:
+    """Fichier de remplissage (BEP 47) : attribut « p » ou dossier `.pad/`.
+
+    Les torrents hybrides v1/v2 en ajoutent entre les fichiers pour aligner
+    les pièces ; leur nom est souvent un simple nombre (`.pad/12345`).
+    """
+    attr = entry.get(b"attr")
+    if isinstance(attr, bytes) and b"p" in attr:
+        return True
+    return len(segments) >= 2 and segments[0] == ".pad"
+
+
 def read_torrent(path: Path) -> TorrentMeta:
     """Lit et valide un .torrent avec les mêmes règles que le serveur.
 
@@ -688,15 +707,19 @@ def read_torrent(path: Path) -> TorrentMeta:
     start, end = spans["info"]
     info_hash = hashlib.sha1(data[start:end]).hexdigest()
 
+    pads: set[int] = set()
     if b"files" in info:
-        entries = [
-            (tuple(segment.decode("utf-8") for segment in entry[b"path"]), int(entry[b"length"]))
-            for entry in info[b"files"]
-        ]
+        entries = []
+        for index, entry in enumerate(info[b"files"]):
+            segments = tuple(segment.decode("utf-8") for segment in entry[b"path"])
+            entries.append((segments, int(entry[b"length"])))
+            if _is_padding(entry, segments):
+                pads.add(index)
     else:
         entries = [((info[b"name"].decode("utf-8"),), size)]
 
     return TorrentMeta(
+        pad_indices=frozenset(pads),
         root_name=info[b"name"].decode("utf-8"),
         files=entries,
         pieces=info[b"pieces"],
@@ -705,7 +728,7 @@ def read_torrent(path: Path) -> TorrentMeta:
         name=name,
         info_hash=info_hash,
         size=size,
-        file_count=file_count,
+        file_count=file_count - len(pads),
         private=private,
         announce=announce_urls[0] if announce_urls else None,
         announce_urls=announce_urls,
@@ -1286,26 +1309,29 @@ def resolve_attributes(
     title: str,
     category_id: int,
     catalog: Catalog,
+    auto: Optional["attrs.Detection"] = None,
 ) -> tuple[list[int], list[str]]:
     """Résout les attributs d'un envoi et vérifie les attributs obligatoires.
 
-    Sources, cumulées : colonne `attributes` du CSV, puis `attribute_rules` de la
-    configuration. Chaque élément est un identifiant de valeur (`12`), un couple
-    `groupe:valeur` (`qualite:1080p`) ou un nom de valeur seul s'il n'est pas
-    ambigu dans la catégorie.
+    Sources, par ordre de priorité : colonne `attributes` du CSV (ou correction
+    faite dans la fenêtre), puis règles `attribute_rules`, puis reconnaissance
+    automatique (nom, NFO, MediaInfo). Une source moins prioritaire ne remplit
+    que les groupes encore vides. Chaque élément est un identifiant de valeur
+    (`12`), un couple `groupe:valeur` (`qualite:1080p`) ou un nom de valeur
+    seul s'il n'est pas ambigu dans la catégorie.
 
     Retourne (identifiants, libellés). Lève ValueError si un attribut est
     inconnu ou si un attribut obligatoire manque.
     """
-    tokens: list[str] = []
+    tokens: list[tuple[str, str]] = []
     if override:
         for key in ("attributes", "attributs"):
             if override.get(key):
-                tokens.extend(_split_list(override[key]))
+                tokens.extend(("manuel", token) for token in _split_list(override[key]))
     for rule in config.attribute_rules:
         try:
             if re.search(rule["pattern"], title):
-                tokens.append(rule["attribute"].strip())
+                tokens.append(("règle", rule["attribute"].strip()))
         except re.error:
             continue
 
@@ -1322,7 +1348,23 @@ def resolve_attributes(
                 return group
         return None
 
-    for token in tokens:
+    def add(value_id: int, origin: str) -> None:
+        if value_id in ids:
+            return
+        group = group_of(value_id)
+        if origin != "manuel" and group is not None and group.id is not None:
+            # Une règle ou la détection ne complète qu'un groupe encore vide.
+            if chosen_by_group.get(group.id) and (not group.multiple or origin != "règle"):
+                return
+        ids.append(value_id)
+        suffix = "" if origin == "manuel" else f" ({origin})"
+        if group is not None and group.id is not None:
+            chosen_by_group.setdefault(group.id, []).append(value_id)
+            labels.append(f"{group.label} : {group.values[value_id][1]}{suffix}")
+        else:
+            labels.append(f"#{value_id}{suffix}")
+
+    for origin, token in tokens:
         value_id: Optional[int] = None
 
         if token.isdigit():
@@ -1349,20 +1391,21 @@ def resolve_attributes(
                 if slug == _slug(value_key) or name.lower() == value_key.lower()
             ]
             if not matches:
+                if origin == "règle":
+                    continue  # règle écrite pour une autre catégorie
                 raise ValueError(f"attribut inconnu pour cette catégorie : {token}")
             if len(matches) > 1:
                 raise ValueError(f"attribut ambigu : {token} (précisez groupe:valeur)")
             value_id = matches[0]
 
-        if value_id in ids:
-            continue
-        ids.append(value_id)
-        group = group_of(value_id)
-        if group is not None and group.id is not None:
-            chosen_by_group.setdefault(group.id, []).append(value_id)
-            labels.append(f"{group.label} : {group.values[value_id][1]}")
-        else:
-            labels.append(f"#{value_id}")
+        add(value_id, origin)
+
+    if auto is not None:
+        for group in groups:
+            if group.id is None or chosen_by_group.get(group.id):
+                continue
+            for value_id in auto.by_group.get(group.id, []):
+                add(value_id, f"auto, {auto.sources.get(value_id, 'nom')}")
 
     for group in groups:
         if group.id is not None and not group.multiple and len(chosen_by_group.get(group.id, [])) > 1:
@@ -1382,7 +1425,7 @@ def resolve_attributes(
     if missing:
         raise ValueError(
             "attribut obligatoire manquant : " + ", ".join(missing)
-            + " (colonne « attributes » du CSV ou attribute_rules)"
+            + " (double-cliquez sur la ligne pour le choisir)"
         )
 
     return ids, labels
@@ -1523,6 +1566,27 @@ class PreviewItem:
     invalid_format: bool = False
 
 
+def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
+    """Reconnaît résolution, source, codecs, langues… pour la catégorie choisie."""
+    category = catalog.categories.get(item.category_id) if item.category_id is not None else None
+    if category is None or not category.groups or item.meta is None:
+        return None
+
+    sources: list[tuple[str, list[str]]] = []
+    if config.use_mediainfo and config.data_dir and attrs.mediainfo_available():
+        try:
+            files = seed._file_paths(item.meta, Path(config.data_dir).expanduser())
+            video = attrs.main_video_file(files)
+            if video is not None:
+                sources.append(("MediaInfo", attrs.features_from_mediainfo(video)))
+        except OSError:
+            pass
+    sources.append(("nom", attrs.features_from_text(f"{item.meta.name} {item.path.stem}")))
+    if item.nfo is not None:
+        sources.append(("NFO", attrs.features_from_text(attrs.read_nfo_text(item.nfo))))
+    return attrs.match_groups(category.groups, sources)
+
+
 def build_preview(
     config: Config,
     torrent_path: Path,
@@ -1601,9 +1665,10 @@ def build_preview(
         item.error = f"publication interdite dans la catégorie « {category.name} » pour ce compte"
         return item
 
+    detection = detect_attributes(config, item, catalog) if config.auto_attributes else None
     try:
         item.attribute_ids, item.attribute_labels = resolve_attributes(
-            config, override, item.title, item.category_id, catalog
+            config, override, item.title, item.category_id, catalog, detection
         )
     except ValueError as exc:
         item.error = str(exc)
@@ -1876,6 +1941,9 @@ class AccountStatus:
     token_scopes: Optional[list[str]] = None
     token_can_upload: Optional[bool] = None
     staff: bool = False
+    # Adresses d'annonce du compte (elles portent la clé personnelle : jamais
+    # affichées ni journalisées), utilisées pour créer des .torrent.
+    announce_urls: list[str] = field(default_factory=list, repr=False)
 
     @classmethod
     def from_payload(cls, data: dict[str, Any]) -> "AccountStatus":
@@ -1895,6 +1963,7 @@ class AccountStatus:
             token_scopes=[str(x) for x in scopes] if isinstance(scopes, list) else None,
             token_can_upload=data.get("token_can_upload") if isinstance(data.get("token_can_upload"), bool) else None,
             staff=role.get("staff") is True,
+            announce_urls=[str(u) for u in data.get("announce_urls") or [] if isinstance(u, str)],
         )
 
     def blocking_reason(self) -> Optional[str]:
@@ -2090,6 +2159,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="Démo : équivaut à --offline.")
     parser.add_argument("--gui", action="store_true", help="Ouvre l'interface graphique (Tkinter).")
     parser.add_argument(
+        "--creer", "--create", dest="create", type=Path, action="append", default=[],
+        help="Crée un .torrent pour ce fichier ou dossier (répétable), dans --dir ou le dossier courant.",
+    )
+    parser.add_argument("--public", action="store_true", help="Avec --creer : torrent public (privé par défaut).")
+    parser.add_argument(
         "--verifier-maj", "--check-update", dest="check_update", action="store_true",
         help="Indique si une nouvelle version est publiée sur GitHub.",
     )
@@ -2124,6 +2198,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.check_update or args.update:
         return run_update(args.update, args.yes)
+    if args.create:
+        return run_create(args)
 
     if args.demo:
         args.offline = True
@@ -2606,6 +2682,31 @@ def _seed_label(settings: seed.SeedSettings) -> str:
 def _pause(config: Config) -> None:
     if config.delay_seconds > 0:
         time.sleep(config.delay_seconds)
+
+
+def run_create(args: argparse.Namespace) -> int:
+    """Crée les .torrent demandés avec l'adresse d'annonce du compte."""
+    import veldra_create as creator
+
+    config = load_config(args.config)
+    announce = ""
+    if config.token and not args.offline:
+        account = fetch_account(config)
+        announce = account.announce_urls[0] if account.announce_urls else ""
+    if not announce:
+        print("Attention : aucune adresse d'annonce (jeton absent ou site injoignable).", file=sys.stderr)
+    output = args.dir or Path(".")
+    failures = 0
+    for source in args.create:
+        try:
+            created = creator.create_torrent(source, output, announce, private=not args.public)
+        except (creator.CreateError, OSError) as exc:
+            failures += 1
+            print(f"✗ {source} : {exc}", file=sys.stderr)
+            continue
+        print(f"✓ {created.path} — {human_size(created.size)}, {created.files} fichier(s), "
+              f"{created.pieces} pièces de {human_size(created.piece_length)}")
+    return 1 if failures else 0
 
 
 def run_update(install: bool, assume_yes: bool) -> int:

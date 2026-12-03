@@ -305,6 +305,61 @@ le fichier est ignoré avec `description trop courte (CSV)`.
 Les captures sont associées au torrent **exact** : l'image
 `MonFichier.Bonus.jpg` d'un autre torrent du même dossier n'est pas jointe.
 
+### Attributs reconnus automatiquement
+
+Plus besoin d'écrire des règles : une fois connecté, le client connaît les
+attributs de chaque catégorie du site (qualité, source, codecs, langues…) et
+choisit lui-même les valeurs qui correspondent, à partir de :
+
+1. **MediaInfo**, si le programme `mediainfo` est installé et que le dossier
+   des **Données** est renseigné : résolution réelle, codecs, langues des
+   pistes, HDR ;
+2. le **nom de la release** (1080p, WEB-DL, x265, MULTI, VFF…) ;
+3. le **NFO** posé à côté du .torrent.
+
+Un « WEB » sans précision va dans la valeur « WEB (non précisé) » si le site
+la propose. La colonne **Attributs** du tableau montre ce qui a été choisi et
+d'où ça vient (`auto, nom`, `auto, MediaInfo`…).
+
+### Corriger dans la fenêtre (sans CSV ni JSON)
+
+**Double-cliquez sur une ligne** pour corriger le titre, la catégorie, les
+attributs et la description. Les corrections sont gardées (par `info_hash`)
+d'une session à l'autre. Cochez « Appliquer ces attributs à l'avenir aux
+titres contenant… » pour que le client apprenne une règle. **Exporter le CSV**
+inclut la colonne `attributes`.
+
+### Créer les .torrent
+
+**Fichier → Créer des .torrent…** (ou le bouton du même nom) : choisissez un
+fichier ou un dossier, ou cochez « un .torrent pour chaque élément du
+dossier ». Le torrent est privé par défaut et reçoit l'adresse d'annonce de
+votre compte (jamais affichée). La taille des pièces est choisie
+automatiquement. Le client propose ensuite d'analyser les .torrent créés, avec
+le bon dossier des données pour la vérification du seed. En ligne de
+commande : `veldra-upload --creer CHEMIN --dir DOSSIER_DES_TORRENTS`.
+
+### Mémorisation
+
+La fenêtre retient les derniers dossiers et réglages. Cochez **Mémoriser le
+jeton** et **Se connecter automatiquement au démarrage** pour ne plus rien
+ressaisir. Le jeton et la clé TMDB ne sont jamais écrits en clair dans les
+préférences :
+
+| Système | Où est gardé le jeton |
+|---|---|
+| Windows | chiffré par Windows (DPAPI), lié à votre session |
+| Linux | trousseau du système (`secret-tool`) s'il est installé, sinon un fichier lisible par vous seul |
+
+Préférences : `%APPDATA%\VeldraUpload` (Windows) ou `~/.config/veldra-upload`
+(Linux).
+
+### Torrents hybrides v1/v2
+
+Les fichiers de remplissage (`.pad/…`, attribut `p`) ne sont plus signalés
+comme absents : ils sont traités comme des zéros lors de la vérification des
+pièces.
+
 ### Fiches TMDB (affiche, description, identifiants)
 
 Trois choix (champ **TMDB** de la fenêtre, `--tmdb`, ou `tmdb_mode`) :
@@ -486,8 +541,8 @@ seulement la nouvelle version à télécharger.
 2. Créer et pousser le tag correspondant :
 
    ```bash
-   git tag v1.7.0
-   git push origin v1.7.0
+   git tag v1.8.0
+   git push origin v1.8.0
    ```
 
 GitHub Actions lance les tests sous Windows et Linux, construit les deux
