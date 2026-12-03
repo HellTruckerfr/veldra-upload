@@ -50,10 +50,14 @@ def keep(entry) -> bool:
         return False  # entraînerait GTK 3 et ses dépendances
     if Path(name).name.startswith(("libgtk-3", "libgdk-3")):
         return False  # tiré par ce même greffon GTK
-    if not sys.platform.startswith("win") and Path(name).name.startswith(("libstdc++.so", "libgcc_s.so")):
-        # Toujours présentes sur le système. Embarquer celles de la machine de
-        # construction (Ubuntu 22.04) empêche les pilotes OpenGL récents de
-        # l'utilisateur de se charger : « Could not initialize GLX », plantage.
+    if not sys.platform.startswith("win") and Path(name).name.startswith(
+        ("libstdc++.so", "libgcc_s.so", "libgbm.so", "libdrm.so")
+    ):
+        # Toujours présentes sur le système, et liées à ses pilotes graphiques.
+        # Embarquer celles de la machine de construction (Ubuntu 22.04) casse
+        # un système plus récent : libstdc++ empêche les pilotes OpenGL de se
+        # charger (« Could not initialize GLX ») ; libgbm/libdrm empêchent le
+        # partage d'images entre Chromium et Qt (fenêtre toute noire).
         return False
     if name.endswith("qtwebengine_devtools_resources.pak"):
         return False  # outils de développement de Chromium, jamais ouverts
