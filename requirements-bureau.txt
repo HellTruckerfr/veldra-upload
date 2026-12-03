@@ -1,0 +1,4 @@
+# Interface « bureau » (fenêtre avec navigateur intégré) : Qt pour Python.
+# La ligne de commande et la fenêtre classique (--gui --classique) n'en ont
+# pas besoin : elles n'utilisent que la bibliothèque standard.
+PySide6-WebEngine>=6.12,<6.13

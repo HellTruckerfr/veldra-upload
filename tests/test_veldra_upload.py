@@ -376,10 +376,10 @@ class CliTests(TorrentFixtureMixin, unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_cli(*self.base_args(), "--visibility", "private", "--public-only")
 
-    def test_gui_receives_folder_limit_and_visibility(self) -> None:
+    def test_classic_gui_receives_folder_limit_and_visibility(self) -> None:
         with patch("veldra_upload_gui.launch_gui") as launched:
             code, _, _ = self.run_cli(
-                "--gui", "--dir", str(self.folder), "--limit", "5", "--private-only"
+                "--gui", "--classique", "--dir", str(self.folder), "--limit", "5", "--private-only"
             )
         self.assertEqual(code, 0)
         launched.assert_called_once_with(
@@ -387,6 +387,22 @@ class CliTests(TorrentFixtureMixin, unittest.TestCase):
             limit=5,
             visibility="private",
         )
+
+    def test_gui_opens_desktop_or_falls_back_to_classic(self) -> None:
+        import types
+
+        desktop = types.ModuleType("veldra_desktop")
+        desktop.launch_desktop = lambda folder, visibility=None: 0  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"veldra_desktop": desktop}), patch("veldra_upload_gui.launch_gui") as classic:
+            code, _, _ = self.run_cli("--gui", "--dir", str(self.folder))
+        self.assertEqual(code, 0)
+        classic.assert_not_called()
+
+        # Sans PySide6 : retour à la fenêtre classique.
+        with patch.dict(sys.modules, {"veldra_desktop": None}), patch("veldra_upload_gui.launch_gui") as classic:
+            code, _, _ = self.run_cli("--gui", "--dir", str(self.folder))
+        self.assertEqual(code, 0)
+        classic.assert_called_once()
 
 
 if __name__ == "__main__":

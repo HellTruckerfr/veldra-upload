@@ -1,0 +1,78 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""
+Construction de l'exécutable autonome (PyInstaller), Windows et Linux.
+
+    pyinstaller --noconfirm packaging/veldra-upload.spec
+
+Qt WebEngine (le navigateur intégré) est lourd. PySide6 embarque par défaut
+tout l'écosystème QML (Quick 3D, graphiques, contrôles…) dont Veldra Upload
+ne se sert pas : on ne garde que les bibliothèques dont WebEngine dépend
+réellement, et les langues français et anglais de Chromium.
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - fourni par PyInstaller
+
+a = Analysis(  # noqa: F821
+    [str(ROOT / "veldra_upload.py")],
+    pathex=[str(ROOT)],
+    datas=[(str(ROOT / "veldra_ui"), "veldra_ui")],
+    hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin"],
+    excludes=[
+        "PySide6.QtQuick3D", "PySide6.Qt3DCore", "PySide6.QtCharts", "PySide6.QtGraphs",
+        "PySide6.QtMultimedia", "PySide6.QtPdf", "PySide6.QtSql", "PySide6.QtTest",
+        "PySide6.QtDesigner", "PySide6.QtBluetooth", "PySide6.QtSerialPort",
+    ],
+    noarchive=False,
+)
+
+# Bibliothèques Qt nécessaires à WebEngine (ldd de libQt6WebEngineCore /
+# WebEngineWidgets) et à l'interface. Toute autre bibliothèque Qt est écartée.
+KEEP_QT = {
+    "Core", "Gui", "Widgets", "Network", "DBus", "OpenGL", "OpenGLWidgets", "Positioning", "PrintSupport",
+    "Qml", "QmlMeta", "QmlModels", "QmlWorkerScript", "Quick", "QuickWidgets", "WebChannel",
+    "WebEngineCore", "WebEngineWidgets", "XcbQpa", "WaylandClient", "EglFSDeviceIntegration", "Svg",
+}
+QT_LIB = re.compile(r"(?:lib)?Qt6([A-Za-z0-9]+)(?:\.so|\.dll|d?\.dll)", re.I)
+
+
+def keep(entry) -> bool:
+    name = entry[0].replace("\\", "/")
+    if "/qml/" in name or name.startswith("PySide6/qml/") or "/Qt/qml/" in name:
+        return False
+    if "qtwebengine_locales/" in name:
+        return Path(name).name in ("fr.pak", "en-US.pak")
+    if "/translations/" in name:
+        return Path(name).name.startswith(("qtbase_fr", "qtwebengine_fr"))
+    if "platformthemes/" in name and "gtk3" in name:
+        return False  # entraînerait GTK 3 et ses dépendances
+    if Path(name).name.startswith(("libgtk-3", "libgdk-3")):
+        return False  # tiré par ce même greffon GTK
+    if name.endswith("qtwebengine_devtools_resources.pak"):
+        return False  # outils de développement de Chromium, jamais ouverts
+    match = QT_LIB.search(Path(name).name)
+    if match and ("/lib/" in name or name.startswith("PySide6/") ) and "plugins" not in name:
+        return match.group(1) in KEEP_QT
+    return True
+
+
+a.binaries = [b for b in a.binaries if keep(b)]
+a.datas = [d for d in a.datas if keep(d)]
+
+pyz = PYZ(a.pure)  # noqa: F821
+
+exe = EXE(  # noqa: F821
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="veldra-upload",
+    icon=str(ROOT / "veldra_ui" / "icone.ico") if sys.platform.startswith("win") else None,
+    console=False if sys.platform.startswith("win") else True,
+    upx=False,
+    strip=not sys.platform.startswith("win"),
+    runtime_tmpdir=None,
+)

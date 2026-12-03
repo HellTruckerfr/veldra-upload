@@ -8,7 +8,8 @@
 Aucune installation : téléchargez le fichier, placez à côté un `config.json`
 (copie de `config.example.json`), puis :
 
-- **double-clic** : ouvre la fenêtre de prévisualisation (aucun envoi) ;
+- **double-clic** : ouvre Veldra Upload (écran de connexion avec le site
+  intégré, puis le bureau : publication à gauche, explorateur à droite) ;
 - **en ligne de commande** : `veldra-upload --dir DOSSIER` simule, `--envoyer`
   publie après confirmation.
 

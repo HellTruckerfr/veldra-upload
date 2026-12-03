@@ -1,0 +1,1622 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Veldra Upload — interface « bureau ».
+
+Une fenêtre sans cadre qui se comporte comme un petit système : écran de
+démarrage animé, écran de connexion (jeton à gauche, site Veldra dans un
+navigateur intégré à droite), puis un bureau avec le logiciel d'upload à
+gauche et l'explorateur de fichiers à droite.
+
+Architecture :
+
+* l'interface est une page HTML locale (`veldra_ui/`) affichée par Qt
+  WebEngine ; elle parle à Python par QWebChannel (objet `Backend`) ;
+* le site est affiché dans une **seconde vue, isolée** : profil privé
+  (rien n'est écrit sur le disque), aucun pont vers Python, navigation
+  limitée au site, téléchargements et permissions refusés. L'application
+  ne lit ni les champs, ni les cookies, ni le contenu des pages du site :
+  seulement l'adresse de la page et la balise publique
+  `<meta name="veldra-session">` ;
+* toute la logique (analyse, publication, création, mises à jour) est celle
+  de `veldra_upload` et des modules de la version 1.8, inchangée.
+
+Sans PySide6 (lancement depuis les sources sans l'avoir installé),
+`launch_desktop` revient à l'interface classique Tkinter.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import veldra_upload as core  # noqa: E402
+import veldra_update as updater  # noqa: E402
+import veldra_prefs as prefs_store  # noqa: E402
+import veldra_create as creator  # noqa: E402
+import veldra_system as system  # noqa: E402
+import veldra_applogin as applogin  # noqa: E402
+
+from PySide6.QtCore import (  # noqa: E402
+    QFile, QIODevice, QObject, QPoint, QRect, QTimer, QUrl, Qt, Signal, Slot,
+)
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut  # noqa: E402
+from PySide6.QtWebChannel import QWebChannel  # noqa: E402
+from PySide6.QtWebEngineCore import (  # noqa: E402
+    QWebEngineHttpRequest, QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QWidget  # noqa: E402
+
+APP_TITLE = "Veldra Upload"
+MIN_WIDTH, MIN_HEIGHT = 1100, 700
+
+# Fiche TMDB par défaut : le site la cherche lui-même (affiche, résumé), pour
+# qu'aucun torrent n'arrive sur le site sans fiche. « Pas de fiche » reste
+# possible dans les réglages de l'analyse.
+DEFAULT_TMDB_MODE = "site"
+
+VISIBILITY_LABELS = {"all": "Tous", "private": "Privés uniquement", "public": "Publics uniquement"}
+SEED_MODES = {"rapide": "Rapide (échantillon)", "complet": "Complète (toutes les pièces)",
+              "fichiers": "Tailles seulement", "off": "Aucune"}
+
+
+def ui_dir() -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "veldra_ui"
+
+
+def base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def load_config() -> core.Config:
+    for name in ("config.json", "config.example.json"):
+        candidate = base_dir() / name
+        if candidate.exists():
+            try:
+                return core.load_config(candidate)
+            except SystemExit:
+                continue
+    return core.Config()
+
+
+# ---------------------------------------------------------------------------
+# Pages web
+# ---------------------------------------------------------------------------
+
+
+class ShellPage(QWebEnginePage):
+    """Page de l'interface : ne quitte jamais ses fichiers locaux."""
+
+    def __init__(self, profile: QWebEngineProfile, home: QUrl, parent: QObject) -> None:
+        super().__init__(profile, parent)
+        self.home = home
+
+    def acceptNavigationRequest(self, url: QUrl, nav_type, is_main_frame: bool) -> bool:  # noqa: N802
+        if url.scheme() == "file" and url.toLocalFile() == self.home.toLocalFile():
+            return True
+        if url.scheme() == "https" and nav_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
+            QDesktopServices.openUrl(url)
+        return False
+
+    def createWindow(self, _type):  # noqa: N802
+        return None
+
+    def javaScriptConsoleMessage(self, level, message, line, source) -> None:  # noqa: N802
+        if os.environ.get("VELDRA_UI_DEBUG"):
+            print(f"[ui] {message} ({line})", file=sys.stderr, flush=True)
+
+
+class SitePage(QWebEnginePage):
+    """Le site Veldra, isolé : rien d'autre que le site n'y est chargé."""
+
+    def __init__(self, profile: QWebEngineProfile, parent: QObject, window: "DesktopWindow") -> None:
+        super().__init__(profile, parent)
+        self.window = window
+
+    def acceptNavigationRequest(self, url: QUrl, nav_type, is_main_frame: bool) -> bool:  # noqa: N802
+        if not is_main_frame:
+            return True
+        target = url.toString()
+        if url.scheme() in ("about", "data") or applogin.same_site(self.window.site_base, target):
+            return True
+        # Un lien vers un autre site s'ouvre dans le navigateur habituel.
+        if url.scheme() in ("http", "https") and nav_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
+            QDesktopServices.openUrl(url)
+        return False
+
+    def createWindow(self, _type):  # noqa: N802
+        # target="_blank" : on reste dans la même vue.
+        return self
+
+    def javaScriptConsoleMessage(self, *args) -> None:  # noqa: N802 - silence
+        return
+
+
+# ---------------------------------------------------------------------------
+# Pont Python ↔ interface
+# ---------------------------------------------------------------------------
+
+
+class Backend(QObject):
+    """Objet exposé à la page `veldra_ui` sous le nom `backend`."""
+
+    event = Signal(str)
+
+    def __init__(self, window: "DesktopWindow") -> None:
+        super().__init__(window)
+        self.win = window
+        self.config = load_config()
+        self.queue: "queue.Queue[tuple[str, Any]]" = queue.Queue()
+        self.prefs = prefs_store.load_preferences()
+        self._migrate_prefs()
+        self.manual: dict[str, dict[str, str]] = dict(self.prefs.get("manual") or {})
+        learned = [r for r in self.prefs.get("attribute_rules") or [] if isinstance(r, dict)]
+        self.config.attribute_rules = learned + list(self.config.attribute_rules)
+        if isinstance(self.prefs.get("check_updates"), bool):
+            self.config.check_updates = self.prefs["check_updates"]
+
+        self.catalog = core.Catalog.offline_catalog()
+        self.connected = False
+        self.connecting = False
+        self.username = ""
+        self.account: Optional[core.AccountStatus] = None
+        self.upload_blocked: Optional[str] = None
+
+        self.items: dict[int, core.PreviewItem] = {}
+        self.order: list[int] = []
+        self.next_id = 1
+        self.folder: Optional[Path] = None
+        self.scan_options: dict = {}
+        self.scanning = False
+        self.publishing = False
+        self.stop_requested = threading.Event()
+        self.create_cancel = threading.Event()
+        self.creating = False
+        self.updating = False
+        self.pending_release: Optional[updater.ReleaseInfo] = None
+        self.seeding = core.seed.SeedSettings()
+        self.state_path = base_dir() / "state.json"
+        self.pkce: Optional[applogin.Pkce] = None
+        # État de la session du site intégré (balise publique veldra-session)
+        # et ouverture automatique de cette session à partir du jeton.
+        self.site_session = ""
+        self.site_open_tried = False
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._pump)
+        self.timer.start(60)
+
+    # ------------------------------------------------------------ utilitaires
+
+    def _migrate_prefs(self) -> None:
+        """Préférences de la 1.x : libellés affichés → codes."""
+        p = self.prefs
+        if "seed_mode" not in p and p.get("seed_label"):
+            p["seed_mode"] = next((k for k, v in SEED_MODES.items() if v == p["seed_label"]), "rapide")
+        if "tmdb_mode" not in p and p.get("tmdb_label"):
+            mode = next((k for k, v in core.tmdb.MODE_LABELS.items() if v == p["tmdb_label"]), "off")
+            # « Pas de fiche » était le réglage par défaut de la 1.x, pas un
+            # choix : la 2.0 demande la fiche au site (voir DEFAULT_TMDB_MODE).
+            p["tmdb_mode"] = DEFAULT_TMDB_MODE if mode == "off" else mode
+        if "visibility" not in p and p.get("visibility_label"):
+            p["visibility"] = next((k for k, v in VISIBILITY_LABELS.items() if v == p["visibility_label"]), "all")
+
+    def emit(self, kind: str, **data: Any) -> None:
+        self.event.emit(json.dumps({"type": kind, **data}, ensure_ascii=False, default=str))
+
+    def log(self, message: str, level: str = "info") -> None:
+        self.emit("log", message=message, level=level, time=datetime.now().strftime("%H:%M:%S"))
+
+    def toast(self, message: str, level: str = "info") -> None:
+        self.emit("toast", message=message, level=level)
+
+    def save_prefs(self) -> None:
+        self.prefs["manual"] = self.manual
+        try:
+            prefs_store.save_preferences(self.prefs)
+        except OSError as exc:
+            self.log(f"Préférences non enregistrées : {exc.__class__.__name__}", "warn")
+
+    def _site(self) -> str:
+        return str(self.prefs.get("site") or self.config.base_url)
+
+    # ---------------------------------------------------------- état initial
+
+    @Slot(result=str)
+    def initialState(self) -> str:  # noqa: N802
+        p = self.prefs
+        seed_mode = p.get("seed_mode") or self.config.seed_check or "rapide"
+        data_dir = p.get("data_dir") or self.config.data_dir or ""
+        suggested = system.suggested_data_dir()
+        state = {
+            "version": core.__version__,
+            "system": system.system_name(),
+            "frozen": updater.is_frozen(),
+            "site": self._site(),
+            "storage": prefs_store.storage_label(),
+            "remember_token": bool(p.get("remember_token")),
+            "auto_connect": bool(p.get("auto_connect")),
+            "has_saved_token": bool(p.get("remember_token")) and bool(prefs_store.load_secret("api_token")),
+            "fullscreen_on_start": bool(p.get("fullscreen_on_start")),
+            "first_run": not p.get("launched_before"),
+            "check_updates": bool(self.config.check_updates),
+            "show_hidden": bool(p.get("show_hidden")),
+            "folder": p.get("folder") or "",
+            "data_dir": data_dir,
+            "suggested_data_dir": suggested,
+            "csv": p.get("csv") or "",
+            "seed_mode": seed_mode if seed_mode in SEED_MODES else "rapide",
+            "seed_modes": SEED_MODES,
+            "tmdb_mode": p.get("tmdb_mode") or ("own" if self.config.tmdb_mode == "own" else DEFAULT_TMDB_MODE),
+            "tmdb_modes": core.tmdb.MODE_LABELS,
+            "tmdb_remember": bool(p.get("remember_tmdb")),
+            "has_tmdb_key": bool(prefs_store.load_secret("tmdb_key")) if p.get("remember_tmdb") else False,
+            "visibility": p.get("visibility") or self.config.visibility or "all",
+            "visibilities": VISIBILITY_LABELS,
+            "recursive": p.get("recursive", True) is not False,
+            "limit": int(p.get("limit") or 0),
+            "explorer_path": p.get("explorer_path") or p.get("folder") or str(Path.home()),
+            "split": p.get("split") or 0.5,
+            "places": [place.as_dict() for place in system.places()],
+            "clients": [client.as_dict() for client in system.torrent_clients()],
+            "categories": self._category_choices(),
+        }
+        if not self.win.self_test:
+            p["launched_before"] = True
+            self.save_prefs()
+        self.win.ui_ready = True
+        return json.dumps(state, ensure_ascii=False)
+
+    def _category_choices(self) -> list[dict]:
+        if self.connected:
+            cats = [c for c in self.catalog.categories.values() if c.slug and c.can_upload]
+            return sorted(({"slug": c.slug, "label": c.name or c.slug} for c in cats), key=lambda c: c["label"].casefold())
+        return [{"slug": slug, "label": slug} for slug in sorted(core.OFFLINE_CATEGORY_IDS)]
+
+    @Slot(str, str)
+    def setPref(self, key: str, value_json: str) -> None:  # noqa: N802
+        allowed = {
+            "fullscreen_on_start", "show_hidden", "folder", "data_dir", "csv", "seed_mode", "tmdb_mode",
+            "visibility", "recursive", "limit", "explorer_path", "split", "auto_connect", "check_updates",
+        }
+        if key not in allowed:
+            return
+        try:
+            value = json.loads(value_json)
+        except ValueError:
+            return
+        self.prefs[key] = value
+        if key == "check_updates":
+            self.config.check_updates = bool(value)
+        if key == "auto_connect" and value and not self.prefs.get("remember_token"):
+            self.prefs["auto_connect"] = False
+        self.save_prefs()
+
+    # ----------------------------------------------------------------- fenêtre
+
+    @Slot()
+    def minimize(self) -> None:
+        self.win.showMinimized()
+
+    @Slot()
+    def toggleMaximize(self) -> None:  # noqa: N802
+        if self.win.isFullScreen():
+            self.win.showNormal()
+        elif self.win.isMaximized():
+            self.win.showNormal()
+        else:
+            self.win.showMaximized()
+
+    @Slot()
+    def toggleFullscreen(self) -> None:  # noqa: N802
+        self.win.toggle_fullscreen()
+
+    @Slot()
+    def close(self) -> None:
+        self.win.close()
+
+    @Slot()
+    def forceQuit(self) -> None:  # noqa: N802
+        self.create_cancel.set()
+        self.stop_requested.set()
+        self.win.force_close()
+
+    @Slot()
+    def startMove(self) -> None:  # noqa: N802
+        if self.win.isMaximized() or self.win.isFullScreen():
+            return
+        handle = self.win.windowHandle()
+        if handle is not None:
+            handle.startSystemMove()
+
+    @Slot(str)
+    def startResize(self, edges: str) -> None:  # noqa: N802
+        if self.win.isMaximized() or self.win.isFullScreen():
+            return
+        flags = Qt.Edge(0)
+        for letter, edge in (("t", Qt.Edge.TopEdge), ("b", Qt.Edge.BottomEdge),
+                             ("l", Qt.Edge.LeftEdge), ("r", Qt.Edge.RightEdge)):
+            if letter in edges:
+                flags |= edge
+        handle = self.win.windowHandle()
+        if handle is not None and flags:
+            handle.startSystemResize(flags)
+
+    # ------------------------------------------------------------ site intégré
+
+    @Slot(int, int, int, int, bool)
+    def setSiteRect(self, x: int, y: int, w: int, h: int, visible: bool) -> None:  # noqa: N802
+        self.win.place_site(QRect(x, y, w, h), visible)
+
+    @Slot(str)
+    def siteCommand(self, command: str) -> None:  # noqa: N802
+        self.win.site_command(command)
+
+    @Slot(bool, bool)
+    def autoLoginStart(self, remember: bool, auto_connect: bool) -> None:  # noqa: N802
+        """« Oui » : ouvre la page de consentement du site."""
+        self.prefs["remember_token"] = bool(remember)
+        self.prefs["auto_connect"] = bool(auto_connect and remember)
+        self.save_prefs()
+        try:
+            site = core.validate_base_url(self._site())
+        except SystemExit as exc:
+            self.emit("autologin", state="error", message=str(exc))
+            return
+        self.pkce = applogin.new_pkce()
+        self.win.site_load(applogin.authorize_url(site, self.pkce))
+        self.emit("autologin", state="consent")
+
+    @Slot()
+    def autoLoginCancel(self) -> None:  # noqa: N802
+        self.pkce = None
+        self.emit("autologin", state="idle")
+
+    def on_site_url(self, url: str) -> None:
+        """Adresse de la page du site (jamais son contenu)."""
+        site = self._site()
+        self.emit("site_url", url=url)
+        if self.pkce is None:
+            return
+        if applogin.is_denied_page(site, url):
+            self.pkce = None
+            self.emit("autologin", state="denied")
+            return
+        code = applogin.callback_code(site, url)
+        if code is None:
+            return
+        pkce, self.pkce = self.pkce, None
+        self.emit("autologin", state="exchanging")
+        threading.Thread(target=self._exchange_worker, args=(site, code, pkce.verifier), daemon=True).start()
+
+    def _exchange_worker(self, site: str, code: str, verifier: str) -> None:
+        try:
+            token, username = applogin.exchange(site, code, verifier, system.device_label(), self.config.timeout_seconds)
+        except applogin.AppLoginError as exc:
+            self.queue.put(("autologin_failed", str(exc)))
+            return
+        self.queue.put(("autologin_token", (token, username)))
+
+    def on_site_session(self, state: str) -> None:
+        self.site_session = state
+        self.emit("site_session", state=state)
+        if state == "invite":
+            self._open_site_session()
+
+    def _open_site_session(self) -> None:
+        """Connecté par jeton : ouvre aussi la session du site intégré.
+
+        Une seule tentative par connexion : un refus (portée absente, site
+        pas encore à jour) ne doit pas boucler à chaque page.
+        """
+        if not self.connected or not self.config.token or self.site_open_tried or self.site_session == "connecte":
+            return
+        self.site_open_tried = True
+        threading.Thread(
+            target=self._site_code_worker, args=(self.config.base_url, self.config.token), daemon=True,
+        ).start()
+
+    @Slot()
+    def retrySiteSession(self) -> None:  # noqa: N802
+        """Ouverture de la fenêtre « Site » : nouvelle tentative si besoin.
+
+        Utile quand le droit « ouvrir le site » a été accordé au jeton après
+        la connexion du logiciel : pas besoin de se reconnecter.
+        """
+        if not self.connected or self.site_session == "connecte":
+            return
+        if time.monotonic() - getattr(self, "_site_retry_at", 0.0) < 5:
+            return
+        self._site_retry_at = time.monotonic()
+        self.site_open_tried = False
+        self._open_site_session()
+
+    def _site_code_worker(self, site: str, token: str) -> None:
+        try:
+            code = applogin.site_session_code(site, token, self.config.timeout_seconds)
+        except applogin.ScopeMissing as exc:
+            self.queue.put(("site_open_failed", ("scope", str(exc))))
+            return
+        except applogin.AppLoginError as exc:
+            self.queue.put(("site_open_failed", ("other", str(exc))))
+            return
+        self.queue.put(("site_code", (site, code)))
+
+    # -------------------------------------------------------------- connexion
+
+    @Slot(str, bool, bool)
+    def connectToken(self, token: str, remember: bool, auto_connect: bool) -> None:  # noqa: N802
+        self.prefs["remember_token"] = bool(remember)
+        self.prefs["auto_connect"] = bool(auto_connect and remember)
+        self.save_prefs()
+        if not remember:
+            prefs_store.delete_secret("api_token")
+        self._connect(token.strip())
+
+    @Slot(result=bool)
+    def connectSaved(self) -> bool:  # noqa: N802
+        token = prefs_store.load_secret("api_token") if self.prefs.get("remember_token") else ""
+        if not token:
+            return False
+        self._connect(token)
+        return True
+
+    @Slot(str)
+    def setSite(self, site: str) -> None:  # noqa: N802
+        try:
+            cleaned = core.validate_base_url(site)
+        except SystemExit as exc:
+            self.toast(str(exc), "error")
+            return
+        self.prefs["site"] = cleaned
+        self.save_prefs()
+        self.win.site_base = cleaned
+        self.win.site_load(cleaned + "/")
+        self.emit("site_changed", site=cleaned)
+
+    def _connect(self, token: str) -> None:
+        if self.connecting or self.connected or self.scanning or self.publishing:
+            return
+        if not token:
+            self.emit("connect_failed", message="Collez votre jeton API (Paramètres › Accès, portée « Publier des torrents »).")
+            return
+        try:
+            site = core.validate_base_url(self._site())
+        except SystemExit as exc:
+            self.emit("connect_failed", message=str(exc))
+            return
+        self.connecting = True
+        self.emit("connecting")
+        threading.Thread(target=self._connect_worker, args=(site, token), daemon=True).start()
+
+    def _connect_worker(self, site: str, token: str) -> None:
+        config = core.Config(**{**self.config.__dict__})
+        config.base_url = site
+        config.token = token
+        try:
+            catalog = core.fetch_catalog(config)
+        except SystemExit as exc:
+            self.queue.put(("connect_failed", str(exc)))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.queue.put(("connect_failed", f"Erreur inattendue : {exc.__class__.__name__}"))
+            return
+        account = core.fetch_account(config)
+        self.queue.put(("connected", (site, token, catalog, account)))
+
+    def _on_connected(self, site: str, token: str, catalog: core.Catalog, account: core.AccountStatus) -> None:
+        self.connecting = False
+        self.account = account
+        self.upload_blocked = account.blocking_reason()
+        self.config.base_url = site
+        self.config.token = token
+        self.catalog = catalog
+        self.connected = True
+        self.username = account.username
+        if self.upload_blocked and account.reason == "nouveau_membre":
+            wait = core.format_wait(account.wait_seconds)
+            status = f"Publication possible dans {wait}." if wait else "Publication pas encore ouverte."
+        elif self.upload_blocked:
+            status = "Publication impossible."
+        else:
+            status = f"{len(catalog.categories)} catégorie(s) disponibles."
+        try:
+            if self.prefs.get("remember_token"):
+                prefs_store.store_secret("api_token", token)
+            else:
+                prefs_store.delete_secret("api_token")
+        except (OSError, ValueError) as exc:
+            self.log(f"Jeton non mémorisé : {exc.__class__.__name__}", "warn")
+        self.save_prefs()
+        who = f" ({self.username})" if self.username else ""
+        self.log(f"Connecté à {site}{who}{' — ' + account.role_label if account.role_label else ''}.", "ok")
+        self.site_open_tried = False
+        self._open_site_session()
+        self.emit(
+            "connected", site=site, username=self.username, role=account.role_label, status=status,
+            blocked=self.upload_blocked or "", categories=self._category_choices(),
+            can_create_with_announce=bool(account.announce_urls),
+        )
+        if self.upload_blocked:
+            self.log("⚠ " + self.upload_blocked.replace("\n", " "), "warn")
+        if self.order and self.folder:
+            self.log("Nouvelle analyse avec les catégories et attributs du site…")
+            self._start_scan(self.scan_options)
+        self._refresh()
+
+    @Slot()
+    def disconnect(self) -> None:
+        if self.publishing or self.scanning:
+            self.toast("Attendez la fin de l'opération en cours.", "warn")
+            return
+        self.connected = False
+        self.username = ""
+        self.upload_blocked = None
+        self.account = None
+        self.config.token = ""
+        self.catalog = core.Catalog.offline_catalog()
+        self.site_open_tried = False
+        # Le site intégré se déconnecte avec le logiciel : sa session privée
+        # est simplement oubliée (aucun cookie n'est lu, ils sont effacés).
+        self.win.site_forget_session()
+        self.log("Déconnecté. Le jeton a été effacé de la mémoire de la fenêtre.")
+        self.emit("disconnected", categories=self._category_choices())
+        self._refresh()
+
+    @Slot()
+    def forgetToken(self) -> None:  # noqa: N802
+        prefs_store.delete_secret("api_token")
+        self.prefs["remember_token"] = False
+        self.prefs["auto_connect"] = False
+        self.save_prefs()
+        self.toast("Jeton oublié sur cet ordinateur.", "ok")
+        self.emit("token_forgotten")
+
+    # --------------------------------------------------------------- fichiers
+
+    @Slot(str, result=str)
+    def listDir(self, path: str) -> str:  # noqa: N802
+        return json.dumps(system.list_directory(path or str(Path.home()), bool(self.prefs.get("show_hidden"))),
+                          ensure_ascii=False)
+
+    @Slot(result=str)
+    def places(self) -> str:
+        return json.dumps([place.as_dict() for place in system.places()], ensure_ascii=False)
+
+    @Slot(str, str, result=str)
+    def pickFolder(self, title: str, start: str) -> str:  # noqa: N802
+        return QFileDialog.getExistingDirectory(self.win, title, start or str(Path.home())) or ""
+
+    @Slot(str, str, result=str)
+    def pickFile(self, title: str, filters: str) -> str:  # noqa: N802
+        chosen, _ = QFileDialog.getOpenFileName(self.win, title, str(Path.home()), filters or "Tous les fichiers (*)")
+        return chosen or ""
+
+    @Slot(str)
+    def openInSystem(self, path: str) -> None:  # noqa: N802
+        if not system.open_in_file_manager(path):
+            self.toast("Impossible d'ouvrir l'explorateur du système.", "warn")
+
+    @Slot(str)
+    def openUrl(self, url: str) -> None:  # noqa: N802
+        if url.startswith("https://"):
+            QDesktopServices.openUrl(QUrl(url))
+
+    # ---------------------------------------------------------------- analyse
+
+    @Slot(str)
+    def startScan(self, options_json: str) -> None:  # noqa: N802
+        try:
+            options = json.loads(options_json)
+        except ValueError:
+            return
+        self._start_scan(options)
+
+    def _start_scan(self, options: dict) -> None:
+        if self.scanning or self.publishing:
+            return
+        folder = Path(str(options.get("folder") or "").strip())
+        if not str(folder) or not folder.is_dir():
+            self.emit("alert", title="Dossier introuvable", message="Choisissez le dossier qui contient vos .torrent.")
+            return
+        csv_text = str(options.get("csv") or "").strip()
+        overrides: dict = {}
+        if csv_text:
+            try:
+                overrides = core.load_csv_overrides(Path(csv_text))
+            except (SystemExit, OSError, UnicodeDecodeError) as exc:
+                self.emit("alert", title="CSV illisible", message=str(exc))
+                return
+        data_text = str(options.get("data_dir") or "").strip()
+        if data_text and not Path(data_text).is_dir():
+            self.emit("alert", title="Dossier des données introuvable", message=data_text)
+            return
+        seed_config = core.Config(**{**self.config.__dict__})
+        seed_config.data_dir = data_text or None
+        seed_config.seed_check = str(options.get("seed_mode") or "rapide")
+        try:
+            seeding = core.seed_settings(seed_config)
+        except core.seed.SeedError as exc:
+            self.emit("alert", title="Vérification du seed", message=str(exc))
+            return
+        mode = str(options.get("tmdb_mode") or DEFAULT_TMDB_MODE)
+        self.config.tmdb_mode = mode if mode in core.tmdb.MODE_LABELS else DEFAULT_TMDB_MODE
+        tmdb_client = None
+        if self.config.tmdb_mode == "own":
+            key = str(options.get("tmdb_key") or "").strip()
+            remember = bool(options.get("tmdb_remember"))
+            if not key and self.prefs.get("remember_tmdb"):
+                key = prefs_store.load_secret("tmdb_key")
+            if not key:
+                self.emit("alert", title="Clé TMDB manquante", message="Collez votre clé TMDB, ou choisissez un autre mode.")
+                return
+            try:
+                core.tmdb.forget_key(base_dir())
+                if remember:
+                    prefs_store.store_secret("tmdb_key", key)
+                elif options.get("tmdb_key"):
+                    prefs_store.delete_secret("tmdb_key")
+                self.prefs["remember_tmdb"] = remember
+            except OSError as exc:
+                self.log(f"Clé TMDB non mémorisée : {exc.__class__.__name__}", "warn")
+            tmdb_client = core.tmdb.TmdbClient(key, self.config.tmdb_language)
+
+        visibility = str(options.get("visibility") or "all")
+        if visibility not in VISIBILITY_LABELS:
+            visibility = "all"
+        forced = str(options.get("category") or "") or None
+        try:
+            limit = max(0, int(options.get("limit") or 0))
+        except (TypeError, ValueError):
+            limit = 0
+        recursive = options.get("recursive", True) is not False
+
+        self.folder = folder
+        self.seeding = seeding
+        self.config.data_dir = data_text or None
+        self.scan_options = {**options, "tmdb_key": ""}
+        self.prefs.update({
+            "folder": str(folder), "data_dir": data_text, "csv": csv_text, "seed_mode": seed_config.seed_check,
+            "tmdb_mode": self.config.tmdb_mode, "visibility": visibility, "recursive": recursive, "limit": limit,
+        })
+        self.save_prefs()
+        self.items.clear()
+        self.order.clear()
+        self.scanning = True
+        self.emit("scan_started", folder=str(folder))
+        self.log(f"Analyse de {folder} …")
+        self._refresh()
+        threading.Thread(
+            target=self._scan_worker,
+            args=(folder, recursive, limit, forced, visibility, overrides, seeding, tmdb_client),
+            daemon=True,
+        ).start()
+
+    def _scan_worker(self, folder: Path, recursive: bool, limit: int, forced: Optional[str], visibility: str,
+                     overrides: dict, seeding: "core.seed.SeedSettings", tmdb_client) -> None:
+        try:
+            files = core.discover_torrents(folder, recursive)
+            total = len(files)
+            if limit > 0:
+                files = files[:limit]
+            self.queue.put(("info", f"{total} fichier(s) .torrent trouvé(s) ; analyse de {len(files)}."))
+            self.queue.put(("info", f"Filtre : {core.VISIBILITY_LABELS[visibility]}. Seed : {core._seed_label(seeding)}."))
+            filtered = 0
+            for index, torrent_path in enumerate(files, start=1):
+                try:
+                    relative = torrent_path.relative_to(folder)
+                except ValueError:
+                    relative = torrent_path
+                item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog)
+                manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
+                if manual:
+                    merged = dict(overrides)
+                    merged[relative.as_posix()] = {**(core.find_override(relative, overrides) or {}), **manual}
+                    item = core.build_preview(self.config, torrent_path, relative, merged, None, self.catalog)
+                if item.meta is not None and not core.matches_visibility(item.meta, visibility):
+                    filtered += 1
+                else:
+                    core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
+                    core.apply_site_tmdb(item, self.config)
+                    core.apply_seed_check(item, seeding)
+                    self.queue.put(("row", item))
+                if index % 10 == 0 or index == len(files):
+                    self.queue.put(("progress", (index, len(files))))
+            self.queue.put(("scan_done", (len(files), total, filtered)))
+        except Exception as exc:  # noqa: BLE001
+            self.queue.put(("scan_fatal", str(exc)))
+
+    # ------------------------------------------------------------------ lignes
+
+    def _row(self, item_id: int) -> dict:
+        item = self.items[item_id]
+        meta = item.meta
+        attrs = ", ".join(label.split(" : ", 1)[-1] for label in item.attribute_labels)
+        manual = bool(meta and meta.info_hash in self.manual)
+        if item.invalid_format:
+            status, warning = "invalid", item.error or "Format torrent invalide"
+        elif item.error or meta is None:
+            status, warning = "error", item.error or "Fichier illisible"
+        else:
+            status, warning = "ok", ""
+        # Les messages du moteur parlent du tableau de l'ancienne fenêtre.
+        warning = re.sub(r"\s*\(double-cliquez[^)]*\)", " : à choisir avec « Corriger »", warning)
+        result = getattr(item, "_desktop_result", None)
+        if result:
+            status, warning = result
+        return {
+            "id": item_id,
+            "file": item.path.name,
+            "title": item.title or item.path.name,
+            "category": item.category_slug or "",
+            "attrs": attrs,
+            "size": core.human_size(meta.size) if meta else "",
+            "files": meta.file_count if meta else 0,
+            "kind": meta.kind if meta else "",
+            "private": bool(meta.private) if meta else True,
+            "hash": meta.info_hash if meta else "",
+            "status": status,
+            "warning": warning,
+            "manual": manual,
+            "seed": item.seed_note or "",
+            "editable": meta is not None,
+        }
+
+    @Slot(int, result=str)
+    def detail(self, item_id: int) -> str:
+        item = self.items.get(item_id)
+        if item is None:
+            return "{}"
+        meta = item.meta
+        lines: list[str] = []
+        if meta is not None:
+            lines.append(f"{core.human_size(meta.size)} · {meta.file_count} fichier(s) · {meta.kind}")
+            lines.append(f"{meta.piece_count} pièce(s) de {core.human_size(meta.piece_length)}")
+            lines.append(f"NFO : {item.nfo.name}" if item.nfo else "NFO : aucun")
+            lines.append(f"Captures : {', '.join(p.name for p in item.screenshots)}" if item.screenshots else "Captures : aucune")
+            if item.tmdb_note:
+                lines.append(item.tmdb_note)
+            if item.seed_note:
+                lines.append(f"Seed : {item.seed_note}")
+            if item.attribute_labels:
+                lines.append("Attributs : " + ", ".join(item.attribute_labels))
+            if meta.announce:
+                # La clé personnelle (passkey) de l'annonce n'est jamais affichée.
+                lines.append(f"Annonce : {core.mask_announce(meta.announce)}")
+        if not item.description and item.extra.get("tmdb_lookup"):
+            description = "(remplie par le site à partir de la fiche TMDB)"
+        else:
+            description = item.description or "(aucune description)"
+        return json.dumps({
+            "row": self._row(item_id),
+            "lines": lines,
+            "path": str(item.path),
+            "description": description,
+            "info_hash": meta.info_hash if meta else "",
+            "error": re.sub(r"\s*\(double-cliquez[^)]*\)", " : à choisir avec « Corriger »", item.error or ""),
+        }, ensure_ascii=False)
+
+    # ------------------------------------------------------------- correction
+
+    @Slot(int, result=str)
+    def editor(self, item_id: int) -> str:
+        item = self.items.get(item_id)
+        if item is None or item.meta is None:
+            return json.dumps({"error": "Ce fichier n'est pas un .torrent valide."}, ensure_ascii=False)
+        categories = []
+        for c in sorted(self.catalog.categories.values(), key=lambda c: (c.name or c.slug or "").casefold()):
+            if not c.slug or not c.can_upload:
+                continue
+            categories.append({
+                "id": c.id, "slug": c.slug, "label": f"{c.name} ({c.slug})" if c.name else c.slug,
+                "groups": [{
+                    "slug": g.slug, "label": g.label, "required": bool(g.required), "multiple": bool(g.multiple),
+                    "values": [{"id": vid, "slug": slug, "name": name} for vid, (slug, name) in g.values.items()],
+                } for g in c.groups],
+            })
+        return json.dumps({
+            "id": item_id,
+            "file": item.path.name,
+            "title": item.title,
+            "category_id": item.category_id,
+            "chosen": list(item.attribute_ids),
+            "description": item.description,
+            "categories": categories,
+            "connected": self.connected,
+            "has_manual": item.meta.info_hash in self.manual,
+            "min_description": core.DESCRIPTION_MIN_LENGTH,
+        }, ensure_ascii=False)
+
+    @Slot(int, str, result=str)
+    def applyEdit(self, item_id: int, payload_json: str) -> str:  # noqa: N802
+        item = self.items.get(item_id)
+        if item is None or item.meta is None or self.scanning or self.publishing:
+            return "Correction impossible pour le moment."
+        try:
+            payload = json.loads(payload_json)
+        except ValueError:
+            return "Données invalides."
+        override: dict[str, str] = {}
+        title = str(payload.get("title") or "").strip()
+        if title and title != item.title:
+            override["title"] = title
+        category = str(payload.get("category") or "")
+        if category:
+            override["category"] = category
+        tokens = [str(t) for t in payload.get("tokens") or []]
+        if tokens:
+            override["attributes"] = ",".join(tokens)
+        description = str(payload.get("description") or "").strip()
+        if description and description != (item.description or "").strip():
+            if len(description) < core.DESCRIPTION_MIN_LENGTH:
+                return f"Description trop courte : au moins {core.DESCRIPTION_MIN_LENGTH} caractères."
+            override["description"] = description
+        rule_text = str(payload.get("rule") or "").strip()
+        self._apply_manual(item_id, override, rule_text, tokens)
+        return ""
+
+    @Slot(int)
+    def resetEdit(self, item_id: int) -> None:  # noqa: N802
+        item = self.items.get(item_id)
+        if item is None or item.meta is None:
+            return
+        self.manual.pop(item.meta.info_hash, None)
+        self._apply_manual(item_id, {}, "", [])
+        self.manual.pop(item.meta.info_hash, None)
+        self.save_prefs()
+        self.emit("row_updated", row=self._row(item_id))
+
+    def _apply_manual(self, item_id: int, override: dict, rule_text: str, rule_values: list[str]) -> None:
+        item = self.items[item_id]
+        assert item.meta is not None
+        self.manual[item.meta.info_hash] = override
+        if rule_text and rule_values:
+            pattern = "(?i)" + re.escape(rule_text)
+            learned = self.prefs.setdefault("attribute_rules", [])
+            for value in rule_values:
+                rule = {"pattern": pattern, "attribute": value}
+                if rule not in learned:
+                    learned.append(rule)
+                    self.config.attribute_rules.insert(0, dict(rule))
+            self.log(f"Règle mémorisée : titres contenant « {rule_text} » → {', '.join(rule_values)}", "ok")
+        self.save_prefs()
+        folder = self.folder or item.path.parent
+        try:
+            relative = item.path.relative_to(folder)
+        except ValueError:
+            relative = item.path
+        base: dict = {}
+        csv_text = str(self.prefs.get("csv") or "").strip()
+        if csv_text:
+            try:
+                base = core.load_csv_overrides(Path(csv_text))
+            except (SystemExit, OSError, UnicodeDecodeError):
+                base = {}
+        merged = dict(base)
+        merged[relative.as_posix()] = {**(core.find_override(relative, base) or {}), **override}
+        new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog)
+        core.apply_site_tmdb(new, self.config)
+        if item.seed_note and not new.error:
+            new.seed_note = item.seed_note
+        self.items[item_id] = new
+        self.log(f"Corrigé : {item.path.name}" + (f" — {new.error}" if new.error else ""), "ok" if not new.error else "warn")
+        self.emit("row_updated", row=self._row(item_id))
+        self._refresh()
+
+    # ------------------------------------------------------------- publication
+
+    def _sendable(self, item: core.PreviewItem) -> bool:
+        return item.meta is not None and item.error is None and item.category_id is not None
+
+    def _refresh(self) -> None:
+        sendable = sum(1 for i in self.order if self._sendable(self.items[i]))
+        errors = sum(1 for i in self.order if not self._sendable(self.items[i]))
+        self.emit(
+            "status", connected=self.connected, scanning=self.scanning, publishing=self.publishing,
+            creating=self.creating, sendable=sendable, errors=errors, total=len(self.order),
+            can_publish=self.connected and not self.scanning and not self.publishing and not self.upload_blocked and sendable > 0,
+            blocked=self.upload_blocked or "",
+        )
+
+    @Slot(result=str)
+    def publishPrepare(self) -> str:  # noqa: N802
+        if not self.connected:
+            return json.dumps({"error": "Connectez-vous pour publier."}, ensure_ascii=False)
+        if self.upload_blocked:
+            return json.dumps({"error": self.upload_blocked}, ensure_ascii=False)
+        try:
+            state = core.load_state(self.state_path)
+        except SystemExit as exc:
+            return json.dumps({"error": f"État de reprise illisible : {exc}"}, ensure_ascii=False)
+        uploads = state["uploads"]
+        candidates = [i for i in self.order if self._sendable(self.items[i])]
+        already = [i for i in candidates if self.items[i].meta.info_hash in uploads]  # type: ignore[union-attr]
+        to_send = [i for i in candidates if self.items[i].meta.info_hash not in uploads]  # type: ignore[union-attr]
+        return json.dumps({
+            "to_send": len(to_send),
+            "already": len(already),
+            "blocked": len(self.order) - len(candidates),
+            "site": self.config.base_url,
+            "username": self.username,
+            "seed_checked": bool(self.seeding.enabled),
+            "tmdb_site": self.config.tmdb_mode == "site",
+            "minutes": round(len(to_send) * max(self.config.delay_seconds, 0) / 60),
+        }, ensure_ascii=False)
+
+    @Slot()
+    def publishStart(self) -> None:  # noqa: N802
+        if not self.connected or self.publishing or self.scanning or self.upload_blocked:
+            return
+        try:
+            state = core.load_state(self.state_path)
+        except SystemExit as exc:
+            self.emit("alert", title="État de reprise illisible", message=str(exc))
+            return
+        uploads = state["uploads"]
+        to_send = [i for i in self.order if self._sendable(self.items[i])
+                   and self.items[i].meta.info_hash not in uploads]  # type: ignore[union-attr]
+        if not to_send:
+            self.emit("alert", title="Rien à publier", message="Aucun fichier valide à publier.")
+            return
+        report_path = base_dir() / f"upload-report-{datetime.now():%Y%m%d-%H%M%S}.csv"
+        self.publishing = True
+        self.stop_requested.clear()
+        self._refresh()
+        self.log(f"Publication de {len(to_send)} fichier(s)… rapport : {report_path}")
+        self.emit("publish_started", total=len(to_send))
+        threading.Thread(target=self._publish_worker, args=(to_send, state, report_path), daemon=True).start()
+
+    @Slot()
+    def publishStop(self) -> None:  # noqa: N802
+        if self.publishing:
+            self.stop_requested.set()
+            self.log("Arrêt demandé : le fichier en cours se termine, puis la publication s'arrête.", "warn")
+
+    def _publish_worker(self, ids: list[int], state: dict, report_path: Path) -> None:
+        counters: dict[str, int] = {}
+        published: list = []
+        report = core.Report(report_path)
+        try:
+            for index, item_id in enumerate(ids, start=1):
+                if self.stop_requested.is_set():
+                    break
+                item = self.items[item_id]
+                self.queue.put(("publish_progress", (index, len(ids), item.path.name)))
+                result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
+                counters[result.counter] = counters.get(result.counter, 0) + 1
+                if result.counter in ("sent", "pending") and result.torrent_id not in (None, ""):
+                    published.append(result.torrent_id)
+                meta = item.meta
+                report.add(file=item.path, info_hash=meta.info_hash if meta else "", title=item.title,
+                           category=item.category_slug, status=result.report_status,
+                           http_status=result.http_status, id=result.torrent_id, message=result.message[:300])
+                self.queue.put(("published", (item_id, result)))
+                if result.fatal:
+                    self.queue.put(("publish_blocked", result.message))
+                    self.stop_requested.set()
+                    break
+                if result.paused and index < len(ids):
+                    deadline = time.monotonic() + self.config.delay_seconds
+                    while time.monotonic() < deadline and not self.stop_requested.is_set():
+                        time.sleep(0.2)
+            if published and self.config.seeders_check_after_upload and not self.stop_requested.is_set():
+                self.queue.put(("info", "Seeders vus par le tracker :"))
+                for torrent_id, seeders in core.check_seeders_after_upload(self.config, published).items():
+                    if seeders is None:
+                        text = "inconnu"
+                    elif seeders == 0:
+                        text = "0 — ajoutez le .torrent du site à votre client et laissez-le en seed"
+                    else:
+                        text = f"{seeders} seeder(s)"
+                    self.queue.put(("info", f"  id {torrent_id} : {text}"))
+        except Exception as exc:  # noqa: BLE001
+            self.queue.put(("info", f"Erreur pendant la publication : {exc.__class__.__name__} : {exc}"))
+        finally:
+            report.close()
+            self.queue.put(("publish_done", (counters, report_path, self.stop_requested.is_set())))
+
+    # -------------------------------------------------------------- export CSV
+
+    @Slot()
+    def exportCsv(self) -> None:  # noqa: N802
+        if not self.order:
+            self.emit("alert", title="Rien à exporter", message="Lancez d'abord une analyse.")
+            return
+        suggested = str(Path.home() / f"apercu-veldra-{datetime.now():%Y%m%d-%H%M%S}.csv")
+        chosen, _ = QFileDialog.getSaveFileName(self.win, "Exporter l'aperçu en CSV", suggested, "CSV (*.csv)")
+        if not chosen:
+            return
+        try:
+            with open(chosen, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["file", "status", "title", "category", "description", "size_bytes", "files",
+                                 "private", "info_hash", "error", "attributes"])
+                for item_id in self.order:
+                    item = self.items[item_id]
+                    meta = item.meta
+                    try:
+                        relative = item.path.relative_to(self.folder) if self.folder else item.path
+                    except ValueError:
+                        relative = item.path
+                    status = "invalid" if item.invalid_format else ("erreur" if item.error or meta is None else "valide")
+                    writer.writerow(core.csv_safe_row([
+                        relative.as_posix(), status, item.title, item.category_slug, item.description,
+                        meta.size if meta else "", meta.file_count if meta else "",
+                        "oui" if meta and meta.private else "non", meta.info_hash if meta else "",
+                        item.error or "", ",".join(self._attribute_tokens(item)),
+                    ]))
+        except OSError as exc:
+            self.emit("alert", title="Export impossible", message=str(exc))
+            return
+        self.log(f"CSV exporté : {chosen}", "ok")
+        self.toast("CSV exporté.", "ok")
+
+    def _attribute_tokens(self, item: core.PreviewItem) -> list[str]:
+        category = self.catalog.categories.get(item.category_id) if item.category_id is not None else None
+        tokens: list[str] = []
+        for value_id in item.attribute_ids:
+            for group in (category.groups if category else []):
+                if value_id in group.values:
+                    tokens.append(f"{group.slug}:{group.values[value_id][0]}")
+                    break
+            else:
+                tokens.append(str(value_id))
+        return tokens
+
+    # --------------------------------------------------------- création .torrent
+
+    @Slot(str)
+    def createStart(self, options_json: str) -> None:  # noqa: N802
+        if self.creating:
+            return
+        try:
+            options = json.loads(options_json)
+        except ValueError:
+            return
+        source = Path(str(options.get("source") or "").strip())
+        output_text = str(options.get("output") or "").strip()
+        if not str(source) or not source.exists():
+            self.emit("alert", title="Contenu introuvable", message=str(source))
+            return
+        if not output_text:
+            self.emit("alert", title="Dossier manquant", message="Choisissez où enregistrer les .torrent.")
+            return
+        output = Path(output_text)
+        if options.get("each"):
+            if not source.is_dir():
+                self.emit("alert", title="Dossier attendu", message="Cette option demande un dossier.")
+                return
+            sources = sorted(p for p in source.iterdir() if not p.name.startswith(".") and not p.is_symlink())
+        else:
+            sources = [source]
+        announce = self.account.announce_urls[0] if self.account and self.account.announce_urls else ""
+        if not announce and not options.get("without_announce"):
+            self.emit("create_needs_confirm")
+            return
+        self.creating = True
+        self.create_cancel.clear()
+        self._refresh()
+        self.emit("create_started", count=len(sources))
+        threading.Thread(
+            target=self._create_worker, args=(sources, output, bool(options.get("private", True)), announce),
+            daemon=True,
+        ).start()
+
+    @Slot()
+    def createCancel(self) -> None:  # noqa: N802
+        self.create_cancel.set()
+
+    def _create_worker(self, sources: list[Path], output: Path, private: bool, announce: str) -> None:
+        made, errors = [], []
+        last = [0.0]
+        for index, source in enumerate(sources, start=1):
+            if self.create_cancel.is_set():
+                break
+
+            def progress(done: int, total: int, index=index, name=source.name) -> None:
+                now = time.monotonic()
+                if now - last[0] > 0.2 or done == total:
+                    last[0] = now
+                    self.queue.put(("create_progress", (index, len(sources), name, done, total)))
+
+            try:
+                created = creator.create_torrent(source, output, announce, private=private,
+                                                 progress=progress, cancelled=self.create_cancel.is_set)
+                made.append(created)
+            except (creator.CreateError, OSError) as exc:
+                errors.append(f"{source.name} : {exc}")
+        self.queue.put(("create_done", (made, errors, output, sources)))
+
+    # ------------------------------------------------------------ mises à jour
+
+    @Slot(bool)
+    def checkUpdate(self, manual: bool) -> None:  # noqa: N802
+        if self.updating:
+            return
+        threading.Thread(target=self._check_update_worker, args=(manual,), daemon=True).start()
+
+    def _check_update_worker(self, manual: bool) -> None:
+        try:
+            release = updater.check_for_update(core.__version__)
+        except Exception as exc:  # noqa: BLE001
+            if manual:
+                message = str(exc) if isinstance(exc, updater.UpdateError) else exc.__class__.__name__
+                self.queue.put(("update_error", f"Vérification impossible : {message}"))
+            return
+        self.queue.put(("update_result", (release, manual)))
+
+    @Slot()
+    def installUpdate(self) -> None:  # noqa: N802
+        release = self.pending_release
+        if release is None or self.updating:
+            return
+        if self.publishing:
+            self.toast("Mise à jour reportée : une publication est en cours.", "warn")
+            return
+        self.updating = True
+        threading.Thread(target=self._update_worker, args=(release,), daemon=True).start()
+
+    def _update_worker(self, release: updater.ReleaseInfo) -> None:
+        def progress(received: int, total: int) -> None:
+            if total:
+                self.queue.put(("update_progress", received * 100 // total))
+
+        try:
+            target = updater.update_executable(release, progress)
+        except (updater.UpdateError, OSError) as exc:
+            self.queue.put(("update_error", f"Mise à jour impossible : {exc}"))
+            return
+        self.queue.put(("update_installed", (release, target)))
+
+    @Slot()
+    def restartApp(self) -> None:  # noqa: N802
+        target = getattr(self, "_installed_target", None)
+        if target is None:
+            return
+        self.win.allow_close = True
+        self.win.close()
+        updater.restart(target, [])
+
+    # ------------------------------------------------------------ boucle d'événements
+
+    def _pump(self) -> None:
+        handled = 0
+        rows: list[dict] = []
+        try:
+            while handled < 400:
+                kind, payload = self.queue.get_nowait()
+                handled += 1
+                if kind == "row":
+                    item_id = self.next_id
+                    self.next_id += 1
+                    self.items[item_id] = payload
+                    self.order.append(item_id)
+                    rows.append(self._row(item_id))
+                    if payload.invalid_format:
+                        self.log(f"⚠ {payload.path.name} : {payload.error}", "warn")
+                    elif payload.error:
+                        self.log(f"✗ {payload.path.name} : {payload.error}", "warn")
+                    continue
+                if rows:
+                    self.emit("rows", rows=rows)
+                    rows = []
+                self._handle(kind, payload)
+        except queue.Empty:
+            pass
+        if rows:
+            self.emit("rows", rows=rows)
+
+    def _handle(self, kind: str, payload: Any) -> None:
+        if kind == "info":
+            self.log(str(payload))
+        elif kind == "progress":
+            done, total = payload
+            self.emit("scan_progress", done=done, total=total)
+        elif kind == "scan_done":
+            done, total, filtered = payload
+            invalid = sum(1 for i in self.order if self.items[i].invalid_format)
+            errors = sum(1 for i in self.order if self.items[i].error and not self.items[i].invalid_format)
+            ready = sum(1 for i in self.order if self._sendable(self.items[i]))
+            self.scanning = False
+            self.log(f"Terminé : {done} inspecté(s), {filtered} filtré(s), {invalid} format(s) invalide(s), "
+                     f"{errors} erreur(s).", "ok")
+            self.emit("scan_done", done=done, total=total, filtered=filtered, invalid=invalid, errors=errors, ready=ready)
+            self._refresh()
+        elif kind == "scan_fatal":
+            self.scanning = False
+            self.log(f"Erreur : {payload}", "error")
+            self.emit("alert", title="Erreur pendant l'analyse", message=str(payload))
+            self._refresh()
+        elif kind == "connected":
+            self._on_connected(*payload)
+        elif kind == "connect_failed":
+            self.connecting = False
+            self.log(f"Connexion refusée : {payload}", "error")
+            self.emit("connect_failed", message=str(payload))
+        elif kind == "autologin_token":
+            token, username = payload
+            self.emit("autologin", state="connected", username=username)
+            # Jeton obtenu sans copier-coller : il est mémorisé de façon
+            # sécurisée comme un jeton collé, si l'utilisateur l'a choisi.
+            self._connect(token)
+        elif kind == "site_code":
+            site, code = payload
+            if self.connected and applogin.same_site(self.win.site_base, site):
+                self.win.site_open_session(site, code)
+                self.log("Site Veldra : session ouverte dans la fenêtre.", "ok")
+        elif kind == "site_open_failed":
+            reason, message = payload
+            self.log(f"Site non connecté automatiquement : {message}", "warn")
+            if reason == "scope":
+                self.emit("site_scope_missing", message=message)
+            else:
+                self.emit("toast", message=f"Le site n'a pas pu être connecté : {message}", level="warn")
+        elif kind == "autologin_failed":
+            self.emit("autologin", state="error", message=str(payload))
+        elif kind == "publish_progress":
+            index, total, name = payload
+            self.emit("publish_progress", index=index, total=total, name=name)
+        elif kind == "published":
+            item_id, result = payload
+            item = self.items[item_id]
+            ok = result.counter in ("sent", "pending", "probable")
+            item._desktop_result = ("sent" if ok else "failed", result.label)  # type: ignore[attr-defined]
+            self.log(f"  {item.path.name} : {result.label}", "ok" if ok else "warn")
+            self.emit("row_updated", row=self._row(item_id))
+        elif kind == "publish_blocked":
+            self.upload_blocked = str(payload)
+            self.log(f"Lot arrêté : {payload}", "error")
+            self.emit("alert", title="Publication refusée par le site", message=str(payload))
+        elif kind == "publish_done":
+            counters, report_path, stopped = payload
+            labels = {"sent": "en ligne", "pending": "en attente de validation", "probable": "probablement publiés",
+                      "duplicate": "doublons", "failed": "échecs"}
+            summary = ", ".join(f"{labels.get(k, k)} : {v}" for k, v in sorted(counters.items())) or "aucun envoi"
+            self.publishing = False
+            self.log(("Publication arrêtée" if stopped else "Publication terminée") + f" — {summary}.", "ok")
+            self.log(f"Rapport : {report_path}")
+            self.emit("publish_done", summary=summary, stopped=stopped, report=str(report_path))
+            self._refresh()
+        elif kind == "create_progress":
+            index, count, name, done, total = payload
+            self.emit("create_progress", index=index, count=count, name=name,
+                      percent=int(1000 * done / total) / 10 if total else 0,
+                      text=f"{core.human_size(done)} / {core.human_size(total)}")
+        elif kind == "create_done":
+            made, errors, output, sources = payload
+            self.creating = False
+            for created in made:
+                self.log(f"Créé : {created.path.name} ({core.human_size(created.size)}, {created.pieces} pièces)", "ok")
+            for error in errors:
+                self.log(f"Non créé : {error}", "warn")
+            parent = str(sources[0].parent) if sources else ""
+            self.emit("create_done", made=len(made), errors=errors, output=str(output), data_parent=parent)
+            self._refresh()
+        elif kind == "update_result":
+            release, manual = payload
+            if release is None:
+                if manual:
+                    self.emit("update_none", version=core.__version__)
+                return
+            self.pending_release = release
+            self.log(f"Nouvelle version disponible : {release.version}", "ok")
+            self.emit("update_available", version=release.version, current=core.__version__,
+                      notes=(release.notes or "")[:2000], page=release.page_url,
+                      installable=updater.is_frozen() and bool(release.asset_url),
+                      system=system.system_name(), asset=release.asset_name or "")
+        elif kind == "update_progress":
+            self.emit("update_progress", percent=payload)
+        elif kind == "update_error":
+            self.updating = False
+            self.log(str(payload), "error")
+            self.emit("update_error", message=str(payload))
+        elif kind == "update_installed":
+            release, target = payload
+            self.updating = False
+            self._installed_target = target
+            self.log(f"Version {release.version} installée (empreinte vérifiée).", "ok")
+            self.emit("update_installed", version=release.version)
+
+
+# ---------------------------------------------------------------------------
+# Fenêtre
+# ---------------------------------------------------------------------------
+
+
+class DesktopWindow(QMainWindow):
+    def __init__(self, self_test: bool = False) -> None:
+        super().__init__()
+        self.allow_close = False
+        self.self_test = self_test
+        self.ui_ready = False
+        self.setWindowTitle(APP_TITLE)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        self.setMinimumSize(MIN_WIDTH, MIN_HEIGHT)
+        icon = ui_dir() / "icone.png"
+        if icon.exists():
+            self.setWindowIcon(QIcon(str(icon)))
+
+        self.container = QWidget(self)
+        self.container.setStyleSheet("background:#07090e;")
+        self.setCentralWidget(self.container)
+
+        self.backend = Backend(self)
+        self.site_base = core.validate_base_url(self.backend._site()) if self._site_ok() else core.Config().base_url
+
+        # Interface : profil privé, aucune donnée sur le disque.
+        self.shell_profile = QWebEngineProfile(self)
+        self.shell = QWebEngineView(self.container)
+        home = QUrl.fromLocalFile(str(ui_dir() / "index.html"))
+        self.shell.setPage(ShellPage(self.shell_profile, home, self.shell))
+        self.shell.page().setBackgroundColor(Qt.GlobalColor.transparent)
+        self.shell.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        settings = self.shell.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        self.channel = QWebChannel(self.shell.page())
+        self.channel.registerObject("backend", self.backend)
+        self.shell.page().setWebChannel(self.channel)
+        self._inject_webchannel(self.shell.page())
+        self.shell.load(home)
+
+        # Site : second profil privé, sans pont vers Python.
+        self.site_profile = QWebEngineProfile(self)
+        self.site_profile.setHttpUserAgent(self.site_profile.httpUserAgent() + " VeldraUpload/" + core.__version__)
+        self.site_profile.downloadRequested.connect(self._refuse_download)
+        self.site = QWebEngineView(self.container)
+        self.site.setPage(SitePage(self.site_profile, self.site, self))
+        site_settings = self.site.settings()
+        for attribute in (
+            QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard,
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
+            QWebEngineSettings.WebAttribute.ScreenCaptureEnabled,
+            QWebEngineSettings.WebAttribute.PluginsEnabled,
+        ):
+            site_settings.setAttribute(attribute, False)
+        self.site.urlChanged.connect(lambda url: self.backend.on_site_url(url.toString()))
+        self.site.loadFinished.connect(self._site_loaded)
+        self.site.page().loadStarted.connect(lambda: self.backend.emit("site_loading", loading=True))
+        self.site.hide()
+        self.site_rect = QRect()
+        self.site_started = False
+
+        for keys, action in (
+            ("F11", self.toggle_fullscreen),
+            ("Escape", self._escape),
+            ("Ctrl+Q", self.close),
+        ):
+            QShortcut(QKeySequence(keys), self, activated=action)
+
+    def _site_ok(self) -> bool:
+        try:
+            core.validate_base_url(self.backend._site())
+            return True
+        except SystemExit:
+            return False
+
+    @staticmethod
+    def _inject_webchannel(page: QWebEnginePage) -> None:
+        resource = QFile(":/qtwebchannel/qwebchannel.js")
+        if not resource.open(QIODevice.OpenModeFlag.ReadOnly):
+            return
+        source = bytes(resource.readAll()).decode("utf-8")
+        resource.close()
+        script = QWebEngineScript()
+        script.setName("qwebchannel")
+        script.setSourceCode(source)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        script.setRunsOnSubFrames(False)
+        page.scripts().insert(script)
+
+    def _refuse_download(self, download) -> None:
+        download.cancel()
+        self.backend.toast("Les téléchargements se font depuis votre navigateur habituel.", "warn")
+
+    def _site_loaded(self, ok: bool) -> None:
+        self.backend.emit("site_loading", loading=False, ok=ok)
+        # Seule la balise publique <meta name="veldra-session"> est lue, dans
+        # un monde JavaScript isolé de celui du site.
+        self.site.page().runJavaScript(
+            "(document.querySelector('meta[name=\"veldra-session\"]')||{}).content||''",
+            QWebEngineScript.ScriptWorldId.ApplicationWorld,
+            lambda value: self.backend.on_site_session(str(value or "")),
+        )
+
+    # ------------------------------------------------------------- géométrie
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.shell.setGeometry(self.container.rect())
+        self.backend.emit("window_state", maximized=self.isMaximized(), fullscreen=self.isFullScreen())
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if hasattr(self, "backend"):
+            self.backend.emit("window_state", maximized=self.isMaximized(), fullscreen=self.isFullScreen())
+
+    def place_site(self, rect: QRect, visible: bool) -> None:
+        self.site_rect = rect
+        if not visible or rect.width() < 50 or rect.height() < 50:
+            self.site.hide()
+            return
+        if not self.site_started:
+            self.site_started = True
+            self.site.load(QUrl(self.site_base + "/"))
+        self.site.setGeometry(rect)
+        self.site.show()
+        self.site.raise_()
+
+    def site_load(self, url: str) -> None:
+        self.site_started = True
+        self.site.load(QUrl(url))
+
+    def site_open_session(self, site: str, code: str) -> None:
+        """Ouvre la session du site par POST, avec l'en-tête de l'application."""
+        from urllib.parse import urlencode
+
+        request = QWebEngineHttpRequest(QUrl(site.rstrip("/") + applogin.OPEN_SESSION_PATH),
+                                        QWebEngineHttpRequest.Method.Post)
+        request.setHeader(applogin.OPEN_SESSION_HEADER.encode("ascii"), b"session")
+        request.setHeader(b"Content-Type", b"application/x-www-form-urlencoded")
+        request.setPostData(urlencode({"code": code}).encode("ascii"))
+        self.site_started = True
+        self.site.load(request)
+
+    def site_forget_session(self) -> None:
+        self.site_profile.cookieStore().deleteAllCookies()
+        if self.site_started:
+            self.site_load(self.site_base + "/connexion")
+
+    def site_command(self, command: str) -> None:
+        if command == "back":
+            self.site.back()
+        elif command == "forward":
+            self.site.forward()
+        elif command == "reload":
+            self.site.reload()
+        elif command == "home":
+            self.site_load(self.site_base + "/")
+        elif command == "login":
+            self.site_load(self.site_base + "/connexion")
+        elif command == "external":
+            QDesktopServices.openUrl(self.site.url())
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showMaximized() if getattr(self, "_was_maximized", False) else self.showNormal()
+        else:
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+
+    def _escape(self) -> None:
+        if self.isFullScreen():
+            self.toggle_fullscreen()
+        else:
+            self.backend.emit("escape")
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if not self.allow_close and (self.backend.publishing or self.backend.creating):
+            event.ignore()
+            self.backend.emit("confirm_quit")
+            return
+        self.backend.save_prefs()
+        self.site.setPage(None)
+        self.shell.setPage(None)
+        super().closeEvent(event)
+
+    @Slot()
+    def force_close(self) -> None:
+        self.allow_close = True
+        self.close()
+
+
+def _place_first_window(window: DesktopWindow, fullscreen: bool) -> None:
+    screen = QGuiApplication.primaryScreen()
+    if fullscreen:
+        window.showFullScreen()
+        return
+    if screen is not None:
+        area = screen.availableGeometry()
+        width = max(MIN_WIDTH, int(area.width() * 0.88))
+        height = max(MIN_HEIGHT, int(area.height() * 0.88))
+        width, height = min(width, area.width()), min(height, area.height())
+        window.resize(width, height)
+        window.move(area.center() - QPoint(width // 2, height // 2))
+    window.show()
+
+
+def _hide_own_console() -> None:
+    """Windows : cache la console ouverte par l'exécutable lui-même.
+
+    L'exécutable reste une application console pour que la ligne de commande
+    fonctionne depuis un terminal. Lancé d'un double-clic, Windows lui ouvre
+    une console vide : on la cache. Lancé depuis un terminal (la console
+    est partagée avec d'autres processus), on n'y touche pas.
+    """
+    if not system.is_windows():
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        processes = (ctypes.c_uint32 * 4)()
+        if kernel32.GetConsoleProcessList(processes, 4) == 1:
+            window = kernel32.GetConsoleWindow()
+            if window:
+                ctypes.windll.user32.ShowWindow(window, 0)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - jamais bloquant
+        pass
+
+
+def self_test(timeout: float = 45.0) -> int:
+    """Vérifie que l'interface s'ouvre et que la page parle à Python (CI)."""
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    window = DesktopWindow(self_test=True)
+    window.resize(MIN_WIDTH, MIN_HEIGHT)
+    window.show()
+    started = time.monotonic()
+    result = {"code": 1}
+
+    def poll() -> None:
+        if window.ui_ready:
+            result["code"] = 0
+            print("Interface bureau : OK", flush=True)
+        elif time.monotonic() - started < timeout:
+            QTimer.singleShot(200, poll)
+            return
+        else:
+            print("Interface bureau : la page ne répond pas", file=sys.stderr, flush=True)
+        window.allow_close = True
+        window.close()
+        app.quit()
+
+    QTimer.singleShot(200, poll)
+    app.exec()
+    return result["code"]
+
+
+def launch_desktop(initial_dir: Optional[Path] = None, visibility: Optional[str] = None) -> int:
+    core.configure_stdout()
+    _hide_own_console()
+    # Chromium : pas de bac à sable GPU capricieux sur les vieux pilotes, et
+    # une échelle correcte sur les écrans haute densité.
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-logging")
+    QApplication.setApplicationName(APP_TITLE)
+    QApplication.setOrganizationName("Veldra")
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = DesktopWindow()
+    if initial_dir and Path(initial_dir).is_dir():
+        window.backend.prefs["folder"] = str(initial_dir)
+        window.backend.prefs["explorer_path"] = str(initial_dir)
+    if visibility in VISIBILITY_LABELS:
+        window.backend.prefs["visibility"] = visibility
+    prefs = window.backend.prefs
+    first_run = not prefs.get("launched_before")
+    _place_first_window(window, bool(prefs.get("fullscreen_on_start")) and not first_run)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Veldra Upload — interface bureau.")
+    parser.add_argument("folder", nargs="?", type=Path, help="Dossier de .torrent à préremplir.")
+    ns = parser.parse_args()
+    sys.exit(launch_desktop(ns.folder))

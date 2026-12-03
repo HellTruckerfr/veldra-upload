@@ -12,3 +12,7 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# Spécification de construction suivie (voir packaging/)
+!packaging/*.spec
+.venv*/

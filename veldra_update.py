@@ -50,7 +50,8 @@ ALLOWED_HOSTS = {
     "github-releases.githubusercontent.com",
 }
 
-MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+# L'exécutable embarque Qt WebEngine (2.0) : environ 170 Mo.
+MAX_DOWNLOAD_BYTES = 400 * 1024 * 1024
 TIMEOUT = 60
 
 

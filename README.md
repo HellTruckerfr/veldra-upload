@@ -8,12 +8,16 @@ catégorie, attributs, description, NFO et captures.
   [Releases](../../releases), sans rien installer.
 - **Prudent par défaut** : sans identification, le client **simule** et
   n'envoie rien. Chaque publication demande une confirmation.
-- **Fenêtre** avec identification par jeton API, et **ligne de commande**
-  pour les scripts.
+- **Interface « bureau »** (2.0) : écran de démarrage, connexion avec le site
+  intégré à droite (connexion automatique possible, sans copier de jeton),
+  puis la publication à gauche et un explorateur de fichiers à droite.
+  **Ligne de commande** pour les scripts.
 - **Mise à jour** depuis GitHub, avec votre accord et vérification SHA-256.
 - **Reprise** : un import interrompu reprend là où il s'était arrêté, sans
   publier deux fois.
-- Python 3.9+ et sa bibliothèque standard uniquement, aucune dépendance.
+- Ligne de commande : Python 3.9+ et sa bibliothèque standard uniquement.
+  L'interface bureau ajoute Qt pour Python (PySide6), déjà inclus dans les
+  exécutables.
 
 ---
 
@@ -152,23 +156,51 @@ Double-cliquez sur l'exécutable, ou :
 veldra-upload --gui --dir ./torrents
 ```
 
-1. Choisissez le dossier de `.torrent`, le dossier des **Données** (pour
-   vérifier le seed) et, si besoin, un CSV de réglages,
-   puis cliquez sur **Analyser** : la fenêtre affiche titre, catégorie,
-   taille, type (privé, public, sans tracker), attributs, description et
-   fichiers joints. Rien n'est envoyé.
-2. Pour publier, renseignez **Site** et **Jeton API** (portée « Publier des
-   torrents »), puis **Se connecter**. Le bandeau passe en rouge : la fenêtre
-   relit les catégories et attributs du site et relance l'analyse.
-3. Cliquez sur **Publier…** : une confirmation indique combien de torrents
-   partent, vers quel site et avec quel compte. Chaque ligne passe en vert
-   (publié) ou en rouge (échec), et **Arrêter** interrompt le lot proprement.
+**La fenêtre.** Au premier lancement, Veldra Upload s'ouvre en grande
+fenêtre ; il propose ensuite de démarrer en plein écran (modifiable dans
+**Paramètres**). Les quatre boutons en haut à gauche : **fermer**,
+**réduire**, **agrandir** (la fenêtre reste redimensionnable, avec une taille
+minimale) et **plein écran total** (bleu : cache tout le reste, Échap ou F11
+pour en sortir).
 
-Les lignes rouges ne sont jamais publiées (format invalide, catégorie,
-attribut obligatoire ou description manquants). Le jeton est masqué ; il
-n'est ni affiché, ni écrit dans le journal, ni enregistré sur disque, et
-**Se déconnecter** l'efface de la fenêtre. Les fichiers déjà publiés sont
-notés dans `state.json` (à côté de l'exécutable) et ne sont pas renvoyés.
+**Se connecter.** À gauche, collez votre jeton API (portée « Publier des
+torrents »). Ou connectez-vous normalement sur le site, affiché à droite :
+Veldra Upload propose alors **« Se connecter automatiquement ? »**. Oui : le
+site vous demande de confirmer la création d'un jeton limité à la publication,
+et ce jeton arrive tout seul dans l'application. Non : vous collez votre jeton.
+
+Le site s'affiche dans un **navigateur privé et isolé** : rien n'est gardé sur
+le disque, aucun lien n'existe entre la page et l'application, et Veldra
+Upload ne lit **jamais** ce que vous tapez sur le site (mot de passe, code
+secret), ni ses cookies. Il lit seulement l'adresse de la page et une balise
+publique qui indique si vous êtes connecté. La connexion automatique suit le
+principe d'OAuth avec PKCE : le code délivré par le site ne sert qu'une fois,
+expire en 2 minutes et n'est utilisable que par l'application qui l'a demandé.
+
+**Le bureau.** À gauche, la publication ; à droite, un explorateur de fichiers
+(raccourcis du système, disques, dossier de téléchargement de vos clients
+torrent détectés : qBittorrent, Transmission, Deluge…).
+
+1. Dans l'explorateur, ouvrez le dossier de `.torrent` puis **Analyser ce
+   dossier** (ou glissez-le sur « Dossier des .torrent »). Rien n'est envoyé.
+2. Les lignes rouges sont à corriger : cliquez dessus puis **Corriger** (titre,
+   catégorie, attributs, description ; une règle peut être mémorisée).
+3. **Réglages de l'analyse** : dossier des données (vérification du seed),
+   fiches TMDB, CSV de réglages, type, catégorie imposée, sous-dossiers, limite.
+4. **Publier** : une confirmation indique combien de torrents partent, vers
+   quel site et avec quel compte. **Arrêter** interrompt le lot proprement.
+
+Clic droit dans l'explorateur : créer un `.torrent`, choisir le dossier des
+données, ouvrir dans l'explorateur du système. La barre du bas donne accès au
+site (**Site Veldra**), au **Journal** et au menu (paramètres, mise à jour,
+déconnexion).
+
+Les lignes rouges ne sont jamais publiées. Le jeton n'est jamais affiché ni
+journalisé ; il n'est mémorisé (trousseau du système, DPAPI sous Windows) que
+si vous le demandez. Les fichiers déjà publiés sont notés dans `state.json`
+(à côté de l'exécutable) et ne sont pas renvoyés.
+
+L'ancienne fenêtre reste disponible : `veldra-upload --gui --classique`.
 
 ### Ligne de commande
 
@@ -504,14 +536,18 @@ envoyé pour que l'équipe puisse le valider.
 
 ## 8. Depuis les sources
 
-Python 3.9 ou plus récent. La fenêtre utilise Tkinter (inclus sous Windows ;
-sous Linux : `sudo apt install python3-tk`).
+Python 3.9 ou plus récent pour la ligne de commande et la fenêtre classique
+(Tkinter : inclus sous Windows ; sous Linux `sudo apt install python3-tk`).
+L'interface bureau demande Python 3.10+ et Qt pour Python :
 
 ```bash
+python3 -m pip install -r requirements-bureau.txt
 python3 veldra_upload.py --help
-python3 veldra_upload.py --gui
+python3 veldra_upload.py --gui          # bureau (sinon, repli sur la fenêtre classique)
 python3 -m unittest discover -s tests -v
 ```
+
+Construire l'exécutable comme la CI : `pyinstaller --noconfirm packaging/veldra-upload.spec`.
 
 Lanceurs de la fenêtre : `lancer-windows.bat`, `lancer-linux.sh`,
 `lancer-macos.command`.
@@ -524,7 +560,9 @@ Le logiciel se met à jour depuis les Releases GitHub de ce dépôt :
 
 - au lancement, la fenêtre regarde si une version plus récente est publiée
   (désactivable avec `"check_updates": false` dans `config.json`) ; le menu
-  **Aide → Rechercher une mise à jour…** le fait à la demande ;
+  menu Veldra (en bas à gauche) **→ Rechercher une mise à jour** le fait à la
+  demande ; la version de votre système (Windows ou Linux) est choisie
+  automatiquement ;
 - en ligne de commande : `veldra-upload --verifier-maj`, puis
   `veldra-upload --mise-a-jour` pour installer.
 

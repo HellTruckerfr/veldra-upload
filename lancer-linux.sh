@@ -1,4 +1,4 @@
 #!/usr/bin/env sh
-# Lance l'interface de prévisualisation hors-ligne.
+# Lance Veldra Upload (interface bureau, ou fenêtre classique sans PySide6).
 cd "$(dirname "$0")" || exit 1
-exec python3 veldra_upload_gui.py "$@"
+exec python3 veldra_upload.py --gui "$@"

@@ -1,0 +1,1241 @@
+/* Veldra Upload — interface « bureau ».
+ *
+ * Toute la logique (analyse, publication, création, mises à jour, connexion)
+ * vit en Python : cette page affiche et transmet. Le pont est QWebChannel,
+ * l'objet `backend` (voir veldra_desktop.py). */
+"use strict";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const icon = (name, cls = "") => `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
+
+let B = null;          // objet Python
+let S = {};            // état initial + réglages courants
+const ui = {
+    screen: "boot",
+    connected: false,
+    username: "",
+    role: "",
+    site: "",
+    blocked: "",
+    rows: new Map(),
+    order: [],
+    filter: "all",
+    selected: null,
+    status: {},
+    autoState: "idle",
+    autoDeclined: false,
+    siteSession: "",
+    siteWindow: false,
+    modalDepth: 0,
+    explorer: { path: "", back: [], forward: [], entries: [], selected: null, filter: "", data: null },
+    logUnread: 0,
+    pendingUpdate: null,
+    bootDone: false,
+    connectTried: false,
+};
+
+function call(name, ...args) {
+    return new Promise((resolve) => B[name](...args, resolve));
+}
+function send(name, ...args) { B[name](...args); }
+function parse(text) { try { return JSON.parse(text || "{}"); } catch { return {}; } }
+
+/* ------------------------------------------------------------------ Démarrage */
+
+document.addEventListener("DOMContentLoaded", () => {
+    new QWebChannel(qt.webChannelTransport, async (channel) => {
+        B = channel.objects.backend;
+        B.event.connect((json) => onEvent(parse(json)));
+        S = parse(await call("initialState"));
+        start();
+    });
+});
+
+function start() {
+    ui.site = S.site;
+    $("#version").textContent = S.version;
+    $("#system").textContent = S.system;
+    $("#storage-label").textContent = S.storage.charAt(0).toUpperCase() + S.storage.slice(1);
+    $("#sitewin-title").textContent = `Site Veldra : ${hostOf(S.site)}`;
+    $("#remember").checked = S.remember_token;
+    $("#autoconnect").checked = S.auto_connect;
+    $("#saved-box").hidden = !S.has_saved_token;
+    setFolder(S.folder);
+    modeLine();
+    document.documentElement.style.setProperty("--left", `${Math.round((S.split || 0.46) * 100)}%`);
+    tickClock();
+    setInterval(tickClock, 15_000);
+    wireWindow();
+    wireLogin();
+    wireDesk();
+    wireExplorer();
+    wireTaskbar();
+
+    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const minBoot = reduce ? 300 : 2900;
+    if (S.auto_connect && S.has_saved_token) {
+        ui.connectTried = true;
+        setBootStatus(`Connexion à ${hostOf(S.site)}…`);
+        call("connectSaved");
+    } else {
+        setBootStatus(S.first_run ? "Premier démarrage" : "Prêt");
+    }
+    const finish = () => {
+        if (ui.bootDone) return;
+        if (ui.connectTried && !ui.connected && !ui.connectSettled && performance.now() < minBoot + 9000) {
+            setTimeout(finish, 150);
+            return;
+        }
+        endBoot();
+    };
+    setTimeout(finish, minBoot);
+    $("#boot").addEventListener("click", () => { if (performance.now() > 900) endBoot(); });
+    if (S.check_updates) setTimeout(() => send("checkUpdate", false), 4000);
+}
+
+function setBootStatus(text) { $("#boot-status").textContent = text; }
+
+function endBoot() {
+    if (ui.bootDone) return;
+    ui.bootDone = true;
+    const boot = $("#boot");
+    boot.classList.add("is-leaving");
+    document.body.classList.remove("is-booting");
+    setTimeout(() => boot.remove(), 700);
+    showScreen(ui.connected ? "desk" : "login");
+    if (S.first_run) {
+        setTimeout(() => toast("Veldra Upload s'ouvre en grande fenêtre. Voulez-vous qu'il démarre en plein écran la prochaine fois ?", "info", [
+            ["Oui, en plein écran", () => setPref("fullscreen_on_start", true, "Il démarrera en plein écran. Modifiable dans Paramètres.")],
+            ["Non merci", () => setPref("fullscreen_on_start", false)],
+        ], 0), 1400);
+    }
+}
+
+function showScreen(name) {
+    ui.screen = name;
+    $("#login").hidden = name !== "login";
+    $("#desk").hidden = name !== "desk";
+    $("#taskbar").hidden = name !== "desk";
+    document.body.classList.toggle("on-login", name === "login");
+    if (name === "desk" && !ui.explorer.path) openDir(S.explorer_path);
+    if (name !== "desk") closeSiteWindow();
+    refreshChip();
+    syncSite();
+    setTimeout(syncSite, 600);
+}
+
+/* ------------------------------------------------------------------ Fenêtre */
+
+function wireWindow() {
+    $$("[data-win]").forEach((b) => b.addEventListener("click", () => {
+        const action = b.dataset.win;
+        if (action === "close") send("close");
+        else if (action === "minimize") send("minimize");
+        else if (action === "maximize") send("toggleMaximize");
+        else if (action === "fullscreen") send("toggleFullscreen");
+    }));
+    const bar = $("#titlebar");
+    bar.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || e.target.closest("button, .session-chip")) return;
+        send("startMove");
+    });
+    bar.addEventListener("dblclick", (e) => { if (!e.target.closest("button")) send("toggleMaximize"); });
+    $$(".edges i").forEach((edge) => edge.addEventListener("mousedown", (e) => {
+        if (e.button === 0) { e.preventDefault(); send("startResize", edge.dataset.edge); }
+    }));
+    new ResizeObserver(() => syncSite()).observe(document.body);
+    window.addEventListener("resize", syncSite);
+    document.addEventListener("mousedown", (e) => {
+        if (!e.target.closest("#start-menu, #start")) closeMenu();
+        if (!e.target.closest("#ctx")) $("#ctx").hidden = true;
+    });
+}
+
+function tickClock() {
+    const now = new Date();
+    $("#clock").textContent = now.toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" }) + "  " +
+        now.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function refreshChip() {
+    const chip = $("#session-chip");
+    if (ui.screen === "boot") { chip.hidden = true; return; }
+    chip.hidden = ui.screen === "login" && !ui.connected;
+    chip.classList.toggle("is-offline", !ui.connected);
+    chip.textContent = ui.connected ? (ui.username || "Connecté") : "Hors ligne";
+}
+
+/* --------------------------------------------- Vue du site (widget natif) */
+
+/* Le site est une vue native posée par-dessus la page : on lui donne la
+ * place du cadre « navigateur » visible, et on la cache dès qu'une fenêtre
+ * de dialogue s'ouvre (elle la recouvrirait). */
+function syncSite() {
+    if (!B) return;
+    let viewport = null;
+    if (ui.bootDone && ui.modalDepth === 0) {
+        if (ui.siteWindow) viewport = $("#sitewin [data-viewport]");
+        else if (ui.screen === "login") viewport = $("#login [data-viewport]");
+    }
+    if (!viewport) { send("setSiteRect", 0, 0, 0, 0, false); return; }
+    const r = viewport.getBoundingClientRect();
+    send("setSiteRect", Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height), true);
+}
+
+function wireBrowserBars() {
+    $$("[data-site]").forEach((b) => b.addEventListener("click", () => send("siteCommand", b.dataset.site)));
+}
+
+function showSiteUrl(url) {
+    let host = "", path = "";
+    try { const u = new URL(url); host = u.host; path = u.pathname + (u.pathname.startsWith("/application/autorisee") ? "" : u.search); } catch { host = url; }
+    $$("[data-host]").forEach((el) => { el.textContent = host; });
+    $$("[data-spath]").forEach((el) => { el.textContent = path === "/" ? "" : path; });
+    const plain = url.startsWith("http://");
+    $$("[data-lock]").forEach((el) => { el.classList.toggle("is-plain", plain); el.parentElement.title = plain ? "Connexion non chiffrée (site local de test)" : "Connexion chiffrée"; });
+}
+
+function hostOf(url) { try { return new URL(url).host; } catch { return url; } }
+
+/* ------------------------------------------------------------------ Connexion */
+
+function wireLogin() {
+    wireBrowserBars();
+    $("#token-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const token = $("#token").value.trim();
+        if (!token) { loginError("Collez votre jeton API, ou connectez-vous sur le site à droite."); return; }
+        loginError("");
+        $("#token-submit").disabled = true;
+        send("connectToken", token, $("#remember").checked, $("#autoconnect").checked);
+    });
+    $("#token-eye").addEventListener("click", () => {
+        const input = $("#token");
+        input.type = input.type === "password" ? "text" : "password";
+    });
+    $("#remember").addEventListener("change", () => { if (!$("#remember").checked) $("#autoconnect").checked = false; });
+    $("#autoconnect").addEventListener("change", () => { if ($("#autoconnect").checked) $("#remember").checked = true; });
+    $("#show-token").addEventListener("click", () => {
+        ui.tokenFormForced = true;
+        $("#token-form").hidden = false;
+        $("#show-token").hidden = true;
+        $("#token").focus();
+    });
+    $("#use-saved").addEventListener("click", () => { loginError(""); call("connectSaved"); });
+    $("#forget-saved").addEventListener("click", () => send("forgetToken"));
+    $("#offline").addEventListener("click", () => showScreen("desk"));
+    $("#site-edit").addEventListener("click", siteAddressModal);
+}
+
+function loginError(message) {
+    const box = $("#login-error");
+    box.textContent = message;
+    box.hidden = !message;
+}
+
+function renderAuto() {
+    const box = $("#auto-box"), body = $("#auto-body");
+    const state = ui.autoState;
+    const loggedOnSite = ui.siteSession === "connecte";
+    if (ui.connected || (state === "idle" && (!loggedOnSite || ui.autoDeclined))) {
+        box.hidden = true;
+        $("#token-form").hidden = false;
+        $("#show-token").hidden = true;
+        syncSite();
+        return;
+    }
+    box.hidden = false;
+    // L'invitation remplace le formulaire : un seul chemin à la fois.
+    if (!ui.tokenFormForced) { $("#token-form").hidden = true; $("#show-token").hidden = false; }
+    if (state === "idle") {
+        body.innerHTML = `<h3>Vous êtes connecté sur le site.</h3>
+            <p>Se connecter automatiquement ? Le site vous demandera de confirmer la création d'un jeton « Publier des torrents ».</p>
+            <div class="row"><button class="btn btn--primary btn--sm" id="auto-yes">Oui, me connecter</button>
+            <button class="btn btn--ghost btn--sm" id="auto-no">Non, je saisis mon jeton</button></div>`;
+        $("#auto-yes").onclick = () => {
+            ui.autoState = "starting";
+            send("autoLoginStart", $("#remember").checked, $("#autoconnect").checked);
+            renderAuto();
+        };
+        $("#auto-no").onclick = () => { ui.autoDeclined = true; renderAuto(); $("#token").focus(); };
+    } else if (state === "consent" || state === "starting") {
+        body.innerHTML = `<h3>Confirmez sur le site</h3>
+            <p>À droite, cliquez sur « Autoriser Veldra Upload ». Le jeton arrive ici tout seul : rien à copier.</p>
+            <div class="row"><button class="btn btn--ghost btn--sm" id="auto-cancel">Annuler</button></div>`;
+        $("#auto-cancel").onclick = () => { send("autoLoginCancel"); ui.autoDeclined = true; };
+    } else if (state === "exchanging" || state === "connected") {
+        body.innerHTML = `<h3><span class="spinner"></span>Connexion en cours…</h3><p>Le site a donné son accord.</p>`;
+    } else if (state === "denied" || state === "error") {
+        body.innerHTML = `<h3>${state === "denied" ? "Autorisation refusée" : "Connexion automatique impossible"}</h3>
+            <p>${esc(ui.autoMessage || "Aucun jeton n'a été créé. Vous pouvez réessayer, ou coller un jeton à la main.")}</p>
+            <div class="row"><button class="btn btn--primary btn--sm" id="auto-retry">Réessayer</button>
+            <button class="btn btn--ghost btn--sm" id="auto-close">Fermer</button></div>`;
+        $("#auto-retry").onclick = () => { ui.autoState = "starting"; send("autoLoginStart", $("#remember").checked, $("#autoconnect").checked); renderAuto(); };
+        $("#auto-close").onclick = () => { ui.autoState = "idle"; ui.autoDeclined = true; renderAuto(); };
+    }
+    syncSite();
+}
+
+function siteAddressModal() {
+    if (ui.connected) { toast("Déconnectez-vous avant de changer de site.", "warn"); return; }
+    modal({
+        title: "Adresse du site",
+        body: `<p>Veldra Upload se connecte à <strong>${esc(ui.site)}</strong>. Ne changez cette adresse que si le staff vous l'a demandé.</p>
+               <input class="input" id="m-site" value="${esc(ui.site)}" spellcheck="false">`,
+        actions: [["Annuler"], ["Enregistrer", () => { send("setSite", $("#m-site").value.trim()); }, "primary"]],
+    });
+}
+
+/* ------------------------------------------------------------------ Bureau */
+
+function wireDesk() {
+    $("#pick-folder").addEventListener("click", async () => {
+        const chosen = await call("pickFolder", "Dossier contenant les fichiers .torrent", S.folder || "");
+        if (chosen) setFolder(chosen, true);
+    });
+    $("#scan").addEventListener("click", startScan);
+    $("#open-options").addEventListener("click", optionsModal);
+    $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
+        $$(".tab").forEach((t) => t.classList.toggle("is-on", t === tab));
+        ui.filter = tab.dataset.filter;
+        renderRows();
+    }));
+    $("#rows").addEventListener("click", (e) => {
+        const li = e.target.closest(".r");
+        if (li) selectRow(Number(li.dataset.id));
+    });
+    $("#rows").addEventListener("dblclick", (e) => {
+        const li = e.target.closest(".r");
+        if (li) editRow(Number(li.dataset.id));
+    });
+    $("#sheet-close").addEventListener("click", closeSheet);
+    $("#sheet-edit").addEventListener("click", () => ui.selected && editRow(ui.selected));
+    $("#sheet-show").addEventListener("click", () => {
+        const row = ui.rows.get(ui.selected);
+        if (row && ui.sheetPath) revealInExplorer(ui.sheetPath);
+    });
+    $("#publish-btn").addEventListener("click", publish);
+    $("#stop-btn").addEventListener("click", () => send("publishStop"));
+    $("#export-btn").addEventListener("click", () => send("exportCsv"));
+    $("#create-btn").addEventListener("click", () => createModal({}));
+
+    const drop = $("#drop-folder");
+    drop.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("text/x-veldra-path")) { e.preventDefault(); drop.classList.add("is-over"); } });
+    drop.addEventListener("dragleave", () => drop.classList.remove("is-over"));
+    drop.addEventListener("drop", (e) => {
+        e.preventDefault();
+        drop.classList.remove("is-over");
+        const payload = parse(e.dataTransfer.getData("text/x-veldra-path"));
+        if (!payload.path) return;
+        setFolder(payload.dir ? payload.path : parentOf(payload.path), true);
+    });
+
+    const splitter = $("#splitter"), split = $("#split");
+    splitter.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const rect = split.getBoundingClientRect();
+        const move = (ev) => {
+            const ratio = Math.min(.68, Math.max(.32, (ev.clientX - rect.left) / rect.width));
+            document.documentElement.style.setProperty("--left", `${(ratio * 100).toFixed(1)}%`);
+            S.split = ratio;
+        };
+        const up = () => { removeEventListener("mousemove", move); removeEventListener("mouseup", up); setPref("split", S.split); };
+        addEventListener("mousemove", move);
+        addEventListener("mouseup", up);
+    });
+}
+
+function setFolder(path, save = false) {
+    S.folder = path || "";
+    $("#folder-path").textContent = S.folder || "Aucun dossier choisi";
+    $("#folder-path").title = S.folder;
+    if (save) setPref("folder", S.folder);
+}
+
+function parentOf(path) {
+    const sep = path.includes("\\") && !path.includes("/") ? "\\" : "/";
+    const parts = path.split(sep);
+    parts.pop();
+    return parts.join(sep) || sep;
+}
+
+function setPref(key, value, message) {
+    S[key] = value;
+    send("setPref", key, JSON.stringify(value));
+    if (message) toast(message, "ok");
+}
+
+function scanOptions() {
+    return {
+        folder: S.folder, data_dir: S.data_dir, csv: S.csv, seed_mode: S.seed_mode, tmdb_mode: S.tmdb_mode,
+        tmdb_key: S.tmdb_key_input || "", tmdb_remember: S.tmdb_remember, visibility: S.visibility,
+        category: S.category || "", recursive: S.recursive, limit: S.limit,
+    };
+}
+
+function startScan() {
+    if (!S.folder) { toast("Choisissez d'abord le dossier qui contient vos .torrent.", "warn"); return; }
+    send("startScan", JSON.stringify(scanOptions()));
+    S.tmdb_key_input = "";
+}
+
+function modeLine() {
+    const line = $("#mode-line");
+    if (ui.connected) {
+        line.innerHTML = `Connecté en tant que <b>${esc(ui.username || "?")}</b>${ui.role ? ` (${esc(ui.role)})` : ""} sur ${esc(hostOf(ui.site))}. ${esc(ui.connStatus || "")}`;
+    } else {
+        line.innerHTML = `Hors ligne : simulation, rien n'est envoyé. <button class="link" id="go-login">Se connecter pour publier</button>`;
+        $("#go-login").onclick = () => showScreen("login");
+    }
+    const blocked = $("#blocked");
+    blocked.hidden = !(ui.connected && ui.blocked);
+    blocked.textContent = ui.blocked;
+}
+
+/* ---------------------------------------------------------------- Lignes */
+
+function rowBucket(row) {
+    if (row.status === "sent") return "done";
+    if (row.status === "ok") return "ready";
+    return "fix";
+}
+
+function rowHtml(row) {
+    const sub = row.warning || [row.attrs, row.seed].filter(Boolean).join(" ; ") || row.file;
+    return `<li class="r r--${row.status}${ui.selected === row.id ? " is-sel" : ""}" data-id="${row.id}" title="${esc(row.file)}">
+        <span class="r__dot"></span>
+        <span class="r__main"><span class="r__title">${esc(row.title)}</span><span class="r__sub">${esc(sub)}</span></span>
+        <span class="r__cat${row.private ? "" : " is-public"}" title="${row.private ? "Torrent privé" : "Torrent public"}">${esc(row.category || "sans catégorie")}</span>
+        <span class="r__size">${esc(row.size)}</span></li>`;
+}
+
+function renderRows() {
+    const list = $("#rows");
+    const rows = ui.order.map((id) => ui.rows.get(id)).filter((r) => ui.filter === "all" || rowBucket(r) === ui.filter);
+    list.innerHTML = rows.map(rowHtml).join("");
+    $("#empty").hidden = ui.order.length > 0;
+    updateCounts();
+}
+
+function appendRows(rows) {
+    const visible = [];
+    for (const row of rows) {
+        ui.rows.set(row.id, row);
+        ui.order.push(row.id);
+        if (ui.filter === "all" || rowBucket(row) === ui.filter) visible.push(row);
+    }
+    $("#rows").insertAdjacentHTML("beforeend", visible.map(rowHtml).join(""));
+    $("#empty").hidden = ui.order.length > 0;
+    updateCounts();
+}
+
+function updateRow(row) {
+    ui.rows.set(row.id, row);
+    const li = $(`#rows .r[data-id="${row.id}"]`);
+    if (li) {
+        if (ui.filter !== "all" && rowBucket(row) !== ui.filter) li.remove();
+        else li.outerHTML = rowHtml(row);
+    }
+    updateCounts();
+    if (ui.selected === row.id && !$("#sheet").hidden) selectRow(row.id);
+}
+
+function updateCounts() {
+    const counts = { all: ui.order.length, ready: 0, fix: 0, done: 0 };
+    for (const id of ui.order) counts[rowBucket(ui.rows.get(id))] += 1;
+    for (const key of Object.keys(counts)) $(`#count-${key}`).textContent = counts[key];
+}
+
+async function selectRow(id) {
+    ui.selected = id;
+    $$("#rows .r").forEach((li) => li.classList.toggle("is-sel", Number(li.dataset.id) === id));
+    const d = parse(await call("detail", id));
+    if (!d.row) return;
+    ui.sheetPath = d.path;
+    $("#sheet-title").textContent = d.row.title;
+    const tags = [d.row.category || "sans catégorie", d.row.private ? "privé" : "public", d.row.size, d.row.manual ? "corrigé à la main" : ""].filter(Boolean);
+    $("#sheet-body").innerHTML = `
+        ${d.error ? `<div class="err">${esc(d.error)}</div>` : ""}
+        ${d.row.status === "sent" || d.row.status === "failed" ? `<div class="${d.row.status === "failed" ? "err" : "pill"}">${esc(d.row.warning)}</div>` : ""}
+        <div class="tag-line">${tags.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>
+        ${d.lines.length ? `<ul>${d.lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}
+        <div><div class="field__label" style="margin-bottom:6px">Description envoyée</div><pre>${esc(d.description)}</pre></div>
+        ${d.info_hash ? `<div class="hash">info_hash ${esc(d.info_hash)}</div>` : ""}
+        <div class="hash">${esc(d.path)}</div>`;
+    $("#sheet-edit").hidden = !d.row.editable;
+    $("#sheet").hidden = false;
+}
+
+function closeSheet() {
+    $("#sheet").hidden = true;
+    ui.selected = null;
+    $$("#rows .r.is-sel").forEach((li) => li.classList.remove("is-sel"));
+}
+
+/* ------------------------------------------------------------- Correction */
+
+async function editRow(id) {
+    const data = parse(await call("editor", id));
+    if (data.error) { alertModal("Correction impossible", data.error); return; }
+    const state = { category: data.categories.find((c) => c.id === data.category_id)?.slug || "", chosen: new Set(data.chosen) };
+    const catOptions = [`<option value="">Choisir une catégorie…</option>`]
+        .concat(data.categories.map((c) => `<option value="${esc(c.slug)}"${c.slug === state.category ? " selected" : ""}>${esc(c.label)}</option>`)).join("");
+    const m = modal({
+        wide: true,
+        title: `Corriger « ${data.file} »`,
+        body: `${data.connected ? "" : `<p class="notice notice--warn" style="margin:0">Connectez-vous pour voir les catégories et attributs réels du site.</p>`}
+            <label class="field"><span class="field__label">Titre</span><input class="input" id="e-title" value="${esc(data.title)}"></label>
+            <label class="field"><span class="field__label">Catégorie</span><select class="input" id="e-cat">${catOptions}</select></label>
+            <div class="groups" id="e-groups"></div>
+            <label class="field"><span class="field__label">Description (laissez-la telle quelle pour garder l'automatique)</span><textarea class="input" id="e-desc">${esc(data.description)}</textarea></label>
+            <label class="check"><input type="checkbox" id="e-rule"><span>Appliquer ces attributs à l'avenir aux titres contenant :</span></label>
+            <input class="input" id="e-rule-text" placeholder="ex. MULTi.1080p" disabled>
+            <p class="form-error" id="e-error" hidden></p>`,
+        actions: [
+            ...(data.has_manual ? [["Revenir à l'automatique", () => { send("resetEdit", id); }, "ghost left"]] : []),
+            ["Annuler"],
+            ["Enregistrer", async () => {
+                const tokens = [];
+                const cat = data.categories.find((c) => c.slug === $("#e-cat").value);
+                for (const group of cat?.groups || []) for (const v of group.values) if (state.chosen.has(v.id)) tokens.push(`${group.slug}:${v.slug}`);
+                const payload = {
+                    title: $("#e-title").value, category: $("#e-cat").value, tokens,
+                    description: $("#e-desc").value, rule: $("#e-rule").checked ? $("#e-rule-text").value : "",
+                };
+                const error = await call("applyEdit", id, JSON.stringify(payload));
+                if (error) { const box = $("#e-error"); box.textContent = error; box.hidden = false; return false; }
+                toast("Correction enregistrée.", "ok");
+                return true;
+            }, "primary"],
+        ],
+    });
+    const renderGroups = () => {
+        const cat = data.categories.find((c) => c.slug === $("#e-cat").value);
+        const host = $("#e-groups", m);
+        if (!cat || !cat.groups.length) { host.innerHTML = `<p style="margin:0">Aucun attribut pour cette catégorie.</p>`; return; }
+        host.innerHTML = cat.groups.map((g, gi) => `<div><div class="group__label">${esc(g.label)}${g.required ? " <i>obligatoire</i>" : ""}${g.multiple ? "" : " <small style='color:var(--faint)'>(un seul choix)</small>"}</div>
+            <div class="chips">${g.values.map((v) => `<button type="button" class="chip${state.chosen.has(v.id) ? " is-on" : ""}" data-g="${gi}" data-v="${v.id}">${esc(v.name)}</button>`).join("")}</div></div>`).join("");
+        $$(".chip", host).forEach((chip) => chip.addEventListener("click", () => {
+            const g = cat.groups[Number(chip.dataset.g)], v = Number(chip.dataset.v);
+            if (state.chosen.has(v)) state.chosen.delete(v);
+            else {
+                if (!g.multiple) g.values.forEach((x) => state.chosen.delete(x.id));
+                state.chosen.add(v);
+            }
+            renderGroups();
+        }));
+    };
+    $("#e-cat", m).addEventListener("change", renderGroups);
+    $("#e-rule", m).addEventListener("change", () => { $("#e-rule-text", m).disabled = !$("#e-rule", m).checked; });
+    renderGroups();
+}
+
+/* ------------------------------------------------------------- Publication */
+
+async function publish() {
+    const p = parse(await call("publishPrepare"));
+    if (p.error) { alertModal("Publication impossible pour l'instant", p.error); return; }
+    if (!p.to_send) {
+        alertModal("Rien à publier", "Aucun fichier valide à publier" + (p.already ? ` (${p.already} déjà traité(s) d'après state.json).` : "."));
+        return;
+    }
+    const facts = [
+        `Les torrents seront visibles sur le site, ou envoyés en validation.`,
+        p.already ? `${p.already} fichier(s) déjà publié(s) seront ignorés.` : "",
+        p.blocked ? `${p.blocked} fichier(s) à corriger ne seront pas envoyés.` : "",
+        p.tmdb_site ? `Fiches TMDB cherchées par le site : un peu plus long.` : "",
+        `Durée estimée : ${p.minutes || "moins d'une"} minute(s).`,
+    ].filter(Boolean);
+    modal({
+        title: `Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""} ?`,
+        body: `<p>Sur <strong>${esc(hostOf(p.site))}</strong>${p.username ? `, avec le compte <strong>${esc(p.username)}</strong>` : ""}.</p>
+            <ul class="facts">${facts.map((f) => `<li>${esc(f)}</li>`).join("")}
+            ${p.seed_checked ? "" : `<li class="warn">Seed non vérifié : indiquez le dossier des données dans « Réglages de l'analyse » pour écarter ce que vous ne partagez pas.</li>`}</ul>`,
+        actions: [["Annuler", () => send("publishStop")], [`Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""}`, () => { send("publishStart"); }, "primary"]],
+    });
+}
+
+/* ------------------------------------------------------------ Réglages analyse */
+
+async function optionsModal() {
+    const seeds = Object.entries(S.seed_modes).map(([k, v]) => `<option value="${k}"${k === S.seed_mode ? " selected" : ""}>${esc(v)}</option>`).join("");
+    const tmdb = Object.entries(S.tmdb_modes).map(([k, v]) => `<option value="${k}"${k === S.tmdb_mode ? " selected" : ""}>${esc(v)}</option>`).join("");
+    const vis = Object.entries(S.visibilities).map(([k, v]) => `<option value="${k}"${k === S.visibility ? " selected" : ""}>${esc(v)}</option>`).join("");
+    const cats = `<option value="">Automatique (règles)</option>` + (S.categories || []).map((c) => `<option value="${esc(c.slug)}"${c.slug === S.category ? " selected" : ""}>${esc(c.label)}</option>`).join("");
+    const suggestion = !S.data_dir && S.suggested_data_dir
+        ? `<button type="button" class="link" id="o-suggest">Utiliser ${esc(S.suggested_data_dir)} (dossier de votre client torrent)</button>` : "";
+    const m = modal({
+        wide: true,
+        title: "Réglages de l'analyse",
+        body: `
+        <label class="field"><span class="field__label">Dossier des données (celui où votre client torrent a les fichiers)</span>
+            <span class="inline-pick"><input class="input" id="o-data" value="${esc(S.data_dir)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="o-data-pick">Choisir…</button></span>
+            <span class="field__help">Sert à vérifier que vous partagez bien chaque torrent avant de le publier. ${suggestion}</span></label>
+        <div class="grid2">
+            <label class="field"><span class="field__label">Vérification du seed</span><select class="input" id="o-seed">${seeds}</select></label>
+            <label class="field"><span class="field__label">Type de torrents</span><select class="input" id="o-vis">${vis}</select></label>
+        </div>
+        <div class="grid2">
+            <label class="field"><span class="field__label">Catégorie</span><select class="input" id="o-cat">${cats}</select></label>
+            <label class="field"><span class="field__label">Nombre maximum de fichiers (0 = tous)</span><input class="input" id="o-limit" type="number" min="0" step="100" value="${Number(S.limit) || 0}"></label>
+        </div>
+        <label class="field"><span class="field__label">Fiches TMDB (affiche, résumé)</span><select class="input" id="o-tmdb">${tmdb}</select>
+            <span class="field__help" id="o-tmdb-help"></span></label>
+        <div id="o-tmdb-key" hidden>
+            <label class="field"><span class="field__label">Ma clé TMDB</span><input class="input" id="o-key" type="password" placeholder="${S.has_tmdb_key ? "Clé mémorisée" : "Collez votre clé"}" spellcheck="false"></label>
+            <label class="check" style="margin-top:10px"><input type="checkbox" id="o-key-remember"${S.tmdb_remember ? " checked" : ""}><span>Mémoriser la clé <em>(${esc(S.storage)})</em></span></label>
+        </div>
+        <label class="field"><span class="field__label">Fichier CSV de réglages (facultatif : titre, catégorie, description, attributs)</span>
+            <span class="inline-pick"><input class="input" id="o-csv" value="${esc(S.csv)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="o-csv-pick">Choisir…</button></span></label>
+        <div class="toggle-row"><div><b>Inclure les sous-dossiers</b><small>Cherche aussi les .torrent rangés plus bas.</small></div>
+            <label class="switch"><input type="checkbox" id="o-rec"${S.recursive ? " checked" : ""}><i></i></label></div>`,
+        actions: [["Annuler"], ["Enregistrer", () => {
+            const values = {
+                data_dir: $("#o-data").value.trim(), seed_mode: $("#o-seed").value, visibility: $("#o-vis").value,
+                tmdb_mode: $("#o-tmdb").value, csv: $("#o-csv").value.trim(), recursive: $("#o-rec").checked,
+                limit: Math.max(0, parseInt($("#o-limit").value, 10) || 0),
+            };
+            for (const [k, v] of Object.entries(values)) setPref(k, v);
+            S.category = $("#o-cat").value;
+            S.tmdb_remember = $("#o-key-remember").checked;
+            S.tmdb_key_input = $("#o-key").value.trim();
+            toast("Réglages enregistrés. Ils servent à la prochaine analyse.", "ok");
+        }, "primary"]],
+    });
+    const helps = { off: "Aucune fiche : description tirée du NFO ou du titre.", own: "Votre clé gratuite (themoviedb.org › Paramètres › API).", site: "Le site cherche la fiche avec sa propre clé. Plus lent : un appel par torrent." };
+    const sync = () => { $("#o-tmdb-key", m).hidden = $("#o-tmdb", m).value !== "own"; $("#o-tmdb-help", m).textContent = helps[$("#o-tmdb", m).value] || ""; };
+    $("#o-tmdb", m).addEventListener("change", sync);
+    sync();
+    $("#o-data-pick", m).onclick = async () => { const c = await call("pickFolder", "Dossier des données téléchargées", $("#o-data").value); if (c) $("#o-data").value = c; };
+    $("#o-csv-pick", m).onclick = async () => { const c = await call("pickFile", "CSV de réglages", "CSV (*.csv);;Tous les fichiers (*)"); if (c) $("#o-csv").value = c; };
+    const sug = $("#o-suggest", m);
+    if (sug) sug.onclick = () => { $("#o-data").value = S.suggested_data_dir; sug.remove(); };
+}
+
+/* ------------------------------------------------------------- Création */
+
+function createModal({ source = "", each = false }) {
+    if (ui.status.creating) { toast("Une création est déjà en cours.", "warn"); return; }
+    const m = modal({
+        wide: true,
+        title: "Créer des .torrent",
+        body: `
+        <label class="field"><span class="field__label">Contenu à partager</span>
+            <span class="inline-pick"><input class="input" id="c-src" value="${esc(source || S.data_dir || "")}" spellcheck="false">
+            <button type="button" class="btn btn--ghost btn--sm" id="c-file">Fichier…</button><button type="button" class="btn btn--ghost btn--sm" id="c-dir">Dossier…</button></span></label>
+        <label class="check"><input type="checkbox" id="c-each"${each ? " checked" : ""}><span>Un .torrent pour chaque fichier ou sous-dossier de ce dossier</span></label>
+        <label class="field"><span class="field__label">Enregistrer les .torrent dans</span>
+            <span class="inline-pick"><input class="input" id="c-out" value="${esc(S.folder || "")}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="c-out-pick">Choisir…</button></span></label>
+        <label class="check"><input type="checkbox" id="c-private" checked><span>Torrent privé (recommandé pour Veldra)</span></label>
+        <p>${ui.connected ? "Adresse d'annonce : celle de votre compte (elle n'est jamais affichée)." : "Vous n'êtes pas connecté : le .torrent n'aura pas d'adresse d'annonce."}</p>
+        <div id="c-progress" hidden><div class="bigbar"><i id="c-bar"></i></div><p id="c-text" style="margin-top:8px"></p></div>`,
+        actions: [["Fermer", () => { if (ui.status.creating) send("createCancel"); }], ["Créer", () => { go(false); return false; }, "primary"]],
+    });
+    m.dataset.kind = "create";
+    const go = (withoutAnnounce) => {
+        send("createStart", JSON.stringify({
+            source: $("#c-src").value.trim(), each: $("#c-each").checked, output: $("#c-out").value.trim(),
+            private: $("#c-private").checked, without_announce: withoutAnnounce,
+        }));
+    };
+    m._go = go;
+    $("#c-file", m).onclick = async () => { const c = await call("pickFile", "Fichier à partager", ""); if (c) $("#c-src").value = c; };
+    $("#c-dir", m).onclick = async () => { const c = await call("pickFolder", "Dossier à partager", $("#c-src").value); if (c) $("#c-src").value = c; };
+    $("#c-out-pick", m).onclick = async () => { const c = await call("pickFolder", "Dossier des .torrent", $("#c-out").value); if (c) $("#c-out").value = c; };
+}
+
+/* ------------------------------------------------------------- Explorateur */
+
+function wireExplorer() {
+    $("#fx-back").onclick = () => { const p = ui.explorer.back.pop(); if (p) { ui.explorer.forward.push(ui.explorer.path); openDir(p, false); } };
+    $("#fx-forward").onclick = () => { const p = ui.explorer.forward.pop(); if (p) { ui.explorer.back.push(ui.explorer.path); openDir(p, false); } };
+    $("#fx-up").onclick = () => { if (ui.explorer.data?.parent) openDir(ui.explorer.data.parent); };
+    $("#fx-reload").onclick = () => openDir(ui.explorer.path, false);
+    $("#fx-search").addEventListener("input", (e) => { ui.explorer.filter = e.target.value.toLowerCase(); renderFiles(); });
+    const list = $("#fx-list");
+    list.addEventListener("click", (e) => {
+        const li = e.target.closest(".f");
+        if (li) selectFile(Number(li.dataset.i));
+    });
+    list.addEventListener("dblclick", (e) => {
+        const li = e.target.closest(".f");
+        if (!li) return;
+        const entry = visibleEntries()[Number(li.dataset.i)];
+        if (entry.dir) openDir(entry.path);
+        else if (entry.kind === "torrent") askScanFolder(parentOf(entry.path));
+    });
+    list.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        const li = e.target.closest(".f");
+        if (li) selectFile(Number(li.dataset.i));
+        else { ui.explorer.selected = null; renderActions(); }
+        openCtx(fileActions(), e.clientX, e.clientY);
+    });
+    list.addEventListener("dragstart", (e) => {
+        const li = e.target.closest(".f");
+        if (!li) return;
+        const entry = visibleEntries()[Number(li.dataset.i)];
+        e.dataTransfer.setData("text/x-veldra-path", JSON.stringify({ path: entry.path, dir: entry.dir }));
+        e.dataTransfer.effectAllowed = "copy";
+    });
+    list.addEventListener("keydown", (e) => {
+        const entries = visibleEntries();
+        if (!entries.length) return;
+        let i = ui.explorer.selected ?? -1;
+        if (e.key === "ArrowDown") i = Math.min(entries.length - 1, i + 1);
+        else if (e.key === "ArrowUp") i = Math.max(0, i - 1);
+        else if (e.key === "Enter" && i >= 0 && entries[i].dir) { openDir(entries[i].path); return; }
+        else if (e.key === "Backspace") { $("#fx-up").click(); return; }
+        else return;
+        e.preventDefault();
+        selectFile(i);
+        $(`#fx-list .f[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" });
+    });
+    renderPlaces();
+}
+
+function openCtx(actions, x, y) {
+    if (!actions.length) return;
+    const ctx = $("#ctx");
+    ctx.innerHTML = actions.map((a, i) => `<button data-i="${i}">${icon(a.icon)}${esc(a.label)}</button>`).join("");
+    ctx.hidden = false;
+    const w = 270, h = actions.length * 36 + 12;
+    ctx.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
+    ctx.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`;
+    $$("button", ctx).forEach((b) => b.onclick = () => { ctx.hidden = true; actions[Number(b.dataset.i)].run(); });
+}
+
+function renderPlaces() {
+    const groups = [["Raccourcis", ["home", "desktop", "downloads", "documents", "videos"]], ["Clients torrent", ["client"]], [S.system === "Windows" ? "Lecteurs" : "Disques", ["drive", "mount"]]];
+    const iconFor = { home: "home", desktop: "desktop", downloads: "downloads", documents: "documents", videos: "videos", client: "client", drive: "drive", mount: "mount" };
+    $("#places").innerHTML = groups.map(([title, kinds]) => {
+        const items = S.places.filter((p) => kinds.includes(p.kind));
+        if (!items.length) return "";
+        return `<div class="places__title">${esc(title)}</div>` + items.map((p) =>
+            `<button class="place place--${p.kind}" data-path="${esc(p.path)}" title="${esc(p.path)}">${icon(iconFor[p.kind] || "folder")}<span>${esc(p.label)}</span>${p.detail && p.kind !== "client" ? `<small>${esc(p.detail)}</small>` : ""}</button>`).join("");
+    }).join("");
+    $$(".place").forEach((b) => b.onclick = () => openDir(b.dataset.path));
+}
+
+async function openDir(path, remember = true) {
+    const data = parse(await call("listDir", path || ""));
+    if (data.error && !data.entries.length && data.error === "Dossier introuvable.") {
+        toast(`Dossier introuvable : ${path}`, "warn");
+        if (!ui.explorer.path) openDir("");
+        return;
+    }
+    if (remember && ui.explorer.path && ui.explorer.path !== data.path) { ui.explorer.back.push(ui.explorer.path); ui.explorer.forward = []; }
+    ui.explorer.path = data.path;
+    ui.explorer.data = data;
+    ui.explorer.selected = null;
+    ui.explorer.filter = "";
+    $("#fx-search").value = "";
+    setPref("explorer_path", data.path);
+    $("#crumbs").innerHTML = data.crumbs.map((c, i) => `${i ? `<span class="crumb-sep">›</span>` : ""}<button class="crumb" data-path="${esc(c.path)}">${esc(c.label)}</button>`).join("");
+    $$(".crumb").forEach((b) => b.onclick = () => openDir(b.dataset.path));
+    const crumbs = $("#crumbs");
+    crumbs.scrollLeft = crumbs.scrollWidth;
+    $("#fx-back").disabled = !ui.explorer.back.length;
+    $("#fx-forward").disabled = !ui.explorer.forward.length;
+    $("#fx-up").disabled = !data.parent;
+    $$(".place").forEach((b) => b.classList.toggle("is-on", b.dataset.path === data.path));
+    renderFiles();
+}
+
+function visibleEntries() {
+    const all = ui.explorer.data?.entries || [];
+    return ui.explorer.filter ? all.filter((e) => e.name.toLowerCase().includes(ui.explorer.filter)) : all;
+}
+
+function humanSize(bytes) {
+    if (!bytes) return "";
+    const units = ["o", "Ko", "Mo", "Go", "To"];
+    let i = 0, n = bytes;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    return `${n.toFixed(n < 10 && i ? 1 : 0).replace(".", ",")} ${units[i]}`;
+}
+
+function renderFiles() {
+    const data = ui.explorer.data;
+    const entries = visibleEntries();
+    const list = $("#fx-list");
+    if (data.error) list.innerHTML = `<li class="files__empty">${esc(data.error)}</li>`;
+    else if (!entries.length) list.innerHTML = `<li class="files__empty">${ui.explorer.filter ? "Aucun élément ne correspond." : "Ce dossier est vide."}</li>`;
+    else {
+        const date = (t) => t ? new Date(t * 1000).toLocaleDateString("fr-FR", { day: "2-digit", month: "short", year: "numeric" }) : "";
+        list.innerHTML = entries.map((e, i) => `<li class="f f--${e.kind}${ui.explorer.selected === i ? " is-sel" : ""}" data-i="${i}" draggable="true" title="${esc(e.name)}">
+            <span class="f__name">${icon(e.kind === "folder" ? "folder" : e.kind)}<span>${esc(e.name)}</span></span>
+            <span class="f__size">${e.dir ? "" : humanSize(e.size)}</span><span class="f__date">${date(e.modified)}</span></li>`).join("")
+            + (data.truncated ? `<li class="files__empty">Dossier très grand : seuls les premiers éléments sont affichés.</li>` : "");
+    }
+    renderActions();
+}
+
+function selectFile(i) {
+    ui.explorer.selected = i;
+    $$("#fx-list .f").forEach((li) => li.classList.toggle("is-sel", Number(li.dataset.i) === i));
+    renderActions();
+}
+
+function fileManagerName() {
+    return S.system === "Windows" ? "l'Explorateur Windows" : S.system === "macOS" ? "le Finder" : "le gestionnaire de fichiers";
+}
+
+function fileActions() {
+    const entry = ui.explorer.selected != null ? visibleEntries()[ui.explorer.selected] : null;
+    const here = ui.explorer.path;
+    const actions = [];
+    if (!entry) {
+        if (ui.explorer.data?.torrents) actions.push({ label: "Analyser ce dossier", icon: "upload", primary: true, run: () => scanHere(here) });
+        actions.push({ label: "Créer un .torrent par élément", icon: "hammer", run: () => createModal({ source: here, each: true }) });
+        actions.push({ label: "En faire le dossier des données", icon: "data", run: () => setData(here) });
+        actions.push({ label: `Ouvrir dans ${fileManagerName()}`, icon: "open", run: () => send("openInSystem", here) });
+        return actions;
+    }
+    if (entry.dir) {
+        actions.push({ label: "Analyser ce dossier", icon: "upload", primary: true, run: () => scanHere(entry.path) });
+        actions.push({ label: "Créer un .torrent", icon: "hammer", run: () => createModal({ source: entry.path }) });
+        actions.push({ label: "En faire le dossier des données", icon: "data", run: () => setData(entry.path) });
+    } else if (entry.kind === "torrent") {
+        actions.push({ label: "Analyser son dossier", icon: "upload", primary: true, run: () => scanHere(parentOf(entry.path)) });
+    } else {
+        actions.push({ label: "Créer un .torrent", icon: "hammer", primary: true, run: () => createModal({ source: entry.path }) });
+    }
+    actions.push({ label: `Montrer dans ${fileManagerName()}`, icon: "open", run: () => send("openInSystem", entry.path) });
+    return actions;
+}
+
+function renderActions() {
+    const bar = $("#fx-actions");
+    const entry = ui.explorer.selected != null ? visibleEntries()[ui.explorer.selected] : null;
+    const data = ui.explorer.data || {};
+    const label = entry ? `<b>${esc(entry.name)}</b>` :
+        (data.torrents ? `Ce dossier contient <b>${data.torrents} .torrent</b>` : `${(data.entries || []).length} élément(s)`);
+    const actions = fileActions();
+    const shown = actions.slice(0, 2);
+    bar.innerHTML = `<span class="sel">${label}</span>` + shown.map((a, i) =>
+        `<button class="btn btn--sm ${a.primary ? "btn--primary" : "btn--ghost"}" data-i="${i}">${icon(a.icon)}${esc(a.label)}</button>`).join("")
+        + (actions.length > shown.length ? `<button class="btn btn--sm btn--ghost" data-more title="Autres actions">Plus…</button>` : "");
+    $$("button[data-i]", bar).forEach((b) => b.onclick = () => actions[Number(b.dataset.i)].run());
+    const more = $("[data-more]", bar);
+    if (more) more.onclick = () => { const r = more.getBoundingClientRect(); openCtx(actions.slice(shown.length), r.left, r.top - (actions.length - shown.length) * 36 - 16); };
+}
+
+function scanHere(path) {
+    setFolder(path, true);
+    startScan();
+}
+
+function askScanFolder(path) {
+    modal({
+        title: "Analyser ce dossier ?",
+        body: `<p>Les .torrent de <strong>${esc(path)}</strong> seront analysés. Rien n'est envoyé.</p>`,
+        actions: [["Annuler"], ["Analyser", () => scanHere(path), "primary"]],
+    });
+}
+
+function setData(path) {
+    setPref("data_dir", path, "Dossier des données enregistré : il sert à vérifier le seed.");
+}
+
+function revealInExplorer(path) {
+    openDir(parentOf(path)).then(() => {
+        const name = path.split(/[\\/]/).pop();
+        const i = visibleEntries().findIndex((e) => e.name === name);
+        if (i >= 0) { selectFile(i); $(`#fx-list .f[data-i="${i}"]`)?.scrollIntoView({ block: "center" }); }
+    });
+}
+
+/* ---------------------------------------------------------- Barre des tâches */
+
+function wireTaskbar() {
+    $("#start").onclick = () => {
+        const menu = $("#start-menu");
+        if (!menu.hidden) { closeMenu(); return; }
+        $("#menu-who").innerHTML = ui.connected
+            ? `<b>${esc(ui.username)}</b>${esc(hostOf(ui.site))}` : `<b>Hors ligne</b>Simulation : rien n'est envoyé`;
+        $("#menu-logout").innerHTML = ui.connected ? `${icon("logout")}Se déconnecter` : `${icon("logout")}Se connecter`;
+        menu.hidden = false;
+        $("#start").classList.add("is-on");
+    };
+    $$("#start-menu [data-action]").forEach((b) => b.onclick = () => { closeMenu(); menuAction(b.dataset.action); });
+    $("#task-upload").onclick = () => { closeSiteWindow(); $("#journal").hidden = true; };
+    $("#task-site").onclick = () => (ui.siteWindow ? closeSiteWindow() : openSiteWindow());
+    $("#task-log").onclick = () => toggleJournal();
+    $("#journal-close").onclick = () => toggleJournal(false);
+    $("#sitewin-close").onclick = closeSiteWindow;
+    $("#update-pill").onclick = () => ui.pendingUpdate && updateModal(ui.pendingUpdate);
+}
+
+function closeMenu() { $("#start-menu").hidden = true; $("#start").classList.remove("is-on"); }
+
+function menuAction(action) {
+    if (action === "settings") settingsModal();
+    else if (action === "help") helpModal();
+    else if (action === "about") aboutModal();
+    else if (action === "update") { toast("Recherche d'une mise à jour…"); send("checkUpdate", true); }
+    else if (action === "logout") { if (ui.connected) send("disconnect"); else showScreen("login"); }
+    else if (action === "quit") send("close");
+}
+
+function openSiteWindow() {
+    send("retrySiteSession");
+    ui.siteWindow = true;
+    $("#sitewin").hidden = false;
+    $("#task-site").classList.add("is-on");
+    $("#task-upload").classList.remove("is-on");
+    requestAnimationFrame(syncSite);
+}
+
+function closeSiteWindow() {
+    ui.siteWindow = false;
+    $("#sitewin").hidden = true;
+    $("#task-site").classList.remove("is-on");
+    $("#task-upload").classList.add("is-on");
+    syncSite();
+}
+
+function toggleJournal(force) {
+    const j = $("#journal");
+    j.hidden = force === undefined ? !j.hidden : !force;
+    $("#task-log").classList.toggle("is-on", !j.hidden);
+    if (!j.hidden) { ui.logUnread = 0; $("#log-badge").hidden = true; const list = $("#journal-list"); list.scrollTop = list.scrollHeight; }
+}
+
+function addLog({ message, level, time }) {
+    const list = $("#journal-list");
+    const li = document.createElement("li");
+    li.className = level;
+    li.innerHTML = `<time>${esc(time)}</time><span>${esc(message)}</span>`;
+    list.append(li);
+    while (list.children.length > 3000) list.firstChild.remove();
+    if ($("#journal").hidden) {
+        if (level === "error" || level === "warn") { ui.logUnread += 1; $("#log-badge").textContent = ui.logUnread; $("#log-badge").hidden = false; }
+    } else list.scrollTop = list.scrollHeight;
+}
+
+/* ------------------------------------------------------------- Paramètres */
+
+function settingsModal() {
+    const row = (id, title, help, checked, disabled = false) => `<div class="toggle-row"><div><b>${title}</b><small>${help}</small></div>
+        <label class="switch"><input type="checkbox" id="${id}"${checked ? " checked" : ""}${disabled ? " disabled" : ""}><i></i></label></div>`;
+    const m = modal({
+        title: "Paramètres",
+        body: `<div>
+            ${row("p-full", "Démarrer en plein écran", "Sinon, Veldra Upload s'ouvre en grande fenêtre.", S.fullscreen_on_start)}
+            ${row("p-auto", "Me connecter tout seul au démarrage", S.remember_token ? "Avec le jeton mémorisé sur cet ordinateur." : "Mémorisez d'abord un jeton à la connexion.", S.auto_connect, !S.remember_token)}
+            ${row("p-upd", "Chercher les mises à jour au démarrage", "Rien n'est installé sans votre accord.", S.check_updates)}
+            ${row("p-hidden", "Afficher les fichiers cachés", "Dans l'explorateur.", S.show_hidden)}
+            </div>
+            <div class="row"><button class="btn btn--ghost btn--sm" id="p-forget"${S.remember_token ? "" : " disabled"}>Oublier le jeton mémorisé</button>
+            <button class="btn btn--ghost btn--sm" id="p-site">Adresse du site…</button></div>`,
+        actions: [["Fermer", null, "primary"]],
+    });
+    $("#p-full", m).onchange = (e) => setPref("fullscreen_on_start", e.target.checked);
+    $("#p-auto", m).onchange = (e) => setPref("auto_connect", e.target.checked);
+    $("#p-upd", m).onchange = (e) => setPref("check_updates", e.target.checked);
+    $("#p-hidden", m).onchange = (e) => { setPref("show_hidden", e.target.checked); openDir(ui.explorer.path, false); };
+    $("#p-forget", m).onclick = () => { send("forgetToken"); closeModal(m); };
+    $("#p-site", m).onclick = () => { closeModal(m); siteAddressModal(); };
+}
+
+function helpModal() {
+    modal({
+        wide: true,
+        title: "Mode d'emploi",
+        body: `<ol class="facts" style="list-style:none">
+            <li>Dans l'explorateur, à droite, ouvrez le dossier qui contient vos .torrent, puis « Analyser ce dossier ». Ou glissez-le sur « Dossier des .torrent ».</li>
+            <li>L'analyse ne publie rien. Les lignes rouges sont à corriger : cliquez dessus puis « Corriger » (titre, catégorie, attributs, description).</li>
+            <li>« Réglages de l'analyse » : dossier des données pour vérifier le seed, fiches TMDB, CSV de réglages, type, catégorie imposée.</li>
+            <li>Connecté, « Publier » envoie les lignes prêtes après une confirmation. Les fichiers déjà publiés sont notés dans state.json et ne sont jamais renvoyés.</li>
+            <li>« Créer des .torrent » fabrique les .torrent à partir de vos fichiers, avec l'adresse d'annonce de votre compte.</li>
+            <li>Les quatre boutons en haut à gauche : fermer, réduire, agrandir, et plein écran total (Échap ou F11 pour en sortir).</li>
+        </ol>
+        <p>Le jeton n'est jamais affiché ni écrit dans un fichier en clair : il est mémorisé ${esc(S.storage)}, seulement si vous le demandez.</p>`,
+        actions: [["Compris", null, "primary"]],
+    });
+}
+
+function aboutModal() {
+    const clients = (S.clients || []).map((c) => c.name).join(", ") || "aucun détecté";
+    modal({
+        title: "Veldra Upload",
+        body: `<p><strong>Version ${esc(S.version)}</strong> pour ${esc(S.system)}.</p>
+            <ul class="facts"><li>Clients torrent trouvés sur cet ordinateur : ${esc(clients)}.</li>
+            <li>Jeton : ${esc(S.storage)}.</li>
+            <li>Le site s'affiche dans un navigateur privé et isolé : Veldra Upload ne lit ni vos identifiants ni vos cookies.</li>
+            <li>Code source libre (GPL v3) : github.com/Veldra-opensource/veldra-upload.</li></ul>`,
+        actions: [["Page du projet", () => send("openUrl", "https://github.com/Veldra-opensource/veldra-upload"), "ghost left"], ["Fermer", null, "primary"]],
+    });
+}
+
+function updateModal(u) {
+    const m = modal({
+        title: `Version ${u.version} disponible`,
+        body: `<p>Vous avez la version ${esc(u.current)}. ${u.installable
+            ? `La version pour ${esc(u.system)} sera téléchargée depuis GitHub, son empreinte SHA-256 vérifiée, puis elle remplacera celle-ci.`
+            : `Téléchargez-la sur la page du projet.`}</p>
+            ${u.notes ? `<pre class="notes">${esc(u.notes)}</pre>` : ""}
+            <div id="u-progress" hidden><div class="bigbar"><i id="u-bar"></i></div><p id="u-text" style="margin-top:8px">Téléchargement…</p></div>`,
+        actions: u.installable
+            ? [["Plus tard"], ["Installer la mise à jour", () => { send("installUpdate"); $("#u-progress").hidden = false; return false; }, "primary"]]
+            : [["Plus tard"], ["Ouvrir la page", () => send("openUrl", u.page), "primary"]],
+    });
+    m.dataset.kind = "update";
+}
+
+/* ------------------------------------------------------------------ Modales */
+
+function modal({ title, body, actions = [["Fermer"]], wide = false }) {
+    const host = $("#modal-host");
+    const el = document.createElement("div");
+    el.className = `modal${wide ? " modal--wide" : ""}`;
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.innerHTML = `<header class="modal__head"><h3>${esc(title)}</h3><button class="icon-btn" data-close title="Fermer">${icon("x")}</button></header>
+        <div class="modal__body">${body}</div>
+        <footer class="modal__foot">${actions.map(([label, , kind = "ghost"], i) => `<button class="btn btn--${kind.split(" ")[0]} ${kind.includes("left") ? "left" : ""}" data-a="${i}">${esc(label)}</button>`).join("")}</footer>`;
+    host.append(el);
+    ui.modalDepth += 1;
+    $("#scrim").hidden = false;
+    syncSite();
+    $("[data-close]", el).onclick = () => closeModal(el);
+    $$("[data-a]", el).forEach((b) => b.onclick = async () => {
+        const fn = actions[Number(b.dataset.a)][1];
+        const keep = fn ? await fn() === false : false;
+        if (!keep) closeModal(el);
+    });
+    setTimeout(() => ($("input:not([type=checkbox]), select, textarea", el) || $(".btn--primary", el))?.focus(), 30);
+    return el;
+}
+
+function closeModal(el) {
+    if (!el || !el.isConnected) return;
+    el.remove();
+    ui.modalDepth = Math.max(0, ui.modalDepth - 1);
+    if (!ui.modalDepth) $("#scrim").hidden = true;
+    syncSite();
+}
+
+function topModal() { const all = $$("#modal-host .modal"); return all[all.length - 1]; }
+
+function alertModal(title, message) {
+    modal({ title, body: `<p style="white-space:pre-line">${esc(message)}</p>`, actions: [["OK", null, "primary"]] });
+}
+
+function toast(message, level = "info", buttons = [], timeout = 5200) {
+    const el = document.createElement("div");
+    el.className = `toast toast--${level}`;
+    const name = level === "ok" ? "check" : level === "warn" || level === "error" ? "warn" : "spark";
+    el.innerHTML = `${icon(name)}<div class="toast__body"><span>${esc(message)}</span>${buttons.length ? `<div class="row">${buttons.map(([l], i) => `<button class="btn btn--sm ${i ? "btn--ghost" : "btn--primary"}" data-b="${i}">${esc(l)}</button>`).join("")}</div>` : ""}</div>`;
+    const remove = () => { el.classList.add("is-out"); setTimeout(() => el.remove(), 260); };
+    $$("[data-b]", el).forEach((b) => b.onclick = () => { buttons[Number(b.dataset.b)][1]?.(); remove(); });
+    $("#toasts").append(el);
+    if (timeout) setTimeout(remove, timeout);
+}
+
+/* ------------------------------------------------------------------ Événements */
+
+function onEvent(e) {
+    switch (e.type) {
+    case "log": addLog(e); break;
+    case "toast": toast(e.message, e.level); break;
+    case "alert": alertModal(e.title, e.message); break;
+    case "window_state":
+        document.body.classList.toggle("is-max", e.maximized);
+        document.body.classList.toggle("is-full", e.fullscreen);
+        setTimeout(syncSite, 50);
+        break;
+    case "escape": {
+        const m = topModal();
+        if (m) closeModal(m);
+        else if (!$("#ctx").hidden) $("#ctx").hidden = true;
+        else if (!$("#start-menu").hidden) closeMenu();
+        else if (!$("#journal").hidden) toggleJournal(false);
+        else if (ui.siteWindow) closeSiteWindow();
+        else if (!$("#sheet").hidden) closeSheet();
+        break;
+    }
+    case "site_url": showSiteUrl(e.url); break;
+    case "site_loading": $$("[data-load]").forEach((el) => el.classList.toggle("is-on", e.loading)); break;
+    case "site_session":
+        ui.siteSession = e.state;
+        if (e.state !== "connecte" && ui.autoState === "idle") ui.autoDeclined = false;
+        renderAuto();
+        break;
+    case "site_scope_missing":
+        toast("Le site n'a pas pu être connecté avec ce jeton. Sur le site, dans Paramètres › Accès, cliquez sur « Autoriser l'ouverture du site » pour ce jeton, ou utilisez la connexion automatique.", "warn", [], 12000);
+        break;
+    case "site_changed": ui.site = e.site; S.site = e.site; $("#sitewin-title").textContent = `Site Veldra : ${hostOf(e.site)}`; toast(`Site : ${e.site}`, "ok"); break;
+    case "autologin":
+        ui.autoState = e.state;
+        ui.autoMessage = e.message || "";
+        renderAuto();
+        break;
+    case "connecting":
+        $("#token-submit").disabled = true;
+        $("#token-submit").innerHTML = `<span class="spinner"></span>Connexion…`;
+        break;
+    case "connected":
+        ui.connected = true;
+        ui.connectSettled = true;
+        ui.username = e.username;
+        ui.role = e.role;
+        ui.site = e.site;
+        ui.blocked = e.blocked;
+        ui.connStatus = e.status;
+        S.categories = e.categories;
+        ui.autoState = "idle";
+        $("#token").value = "";
+        $("#token-submit").disabled = false;
+        $("#token-submit").textContent = "Se connecter";
+        modeLine();
+        refreshChip();
+        if (ui.bootDone && ui.screen === "login") {
+            showScreen("desk");
+            toast(`Bienvenue ${e.username || ""}.`.replace(" .", "."), "ok");
+        }
+        if (e.blocked) toast(e.blocked, "warn", [], 9000);
+        break;
+    case "connect_failed":
+        ui.connectSettled = true;
+        $("#token-submit").disabled = false;
+        $("#token-submit").textContent = "Se connecter";
+        if (ui.autoState !== "idle") { ui.autoState = "error"; ui.autoMessage = e.message; renderAuto(); }
+        if (ui.bootDone) { if (ui.screen === "login") loginError(e.message); else alertModal("Connexion impossible", e.message); }
+        else setTimeout(() => loginError(e.message), 900);
+        break;
+    case "disconnected":
+        ui.connected = false;
+        ui.username = "";
+        ui.blocked = "";
+        S.categories = e.categories;
+        S.has_saved_token = S.remember_token;
+        modeLine();
+        refreshChip();
+        showScreen("login");
+        break;
+    case "token_forgotten":
+        S.remember_token = false; S.auto_connect = false; S.has_saved_token = false;
+        $("#saved-box").hidden = true;
+        $("#remember").checked = false;
+        $("#autoconnect").checked = false;
+        break;
+    case "scan_started":
+        ui.rows.clear(); ui.order = []; closeSheet(); renderRows();
+        $("#scan-progress").hidden = false;
+        $("#scan-progress i").style.width = "4%";
+        break;
+    case "scan_progress": $("#scan-progress i").style.width = `${Math.max(4, (100 * e.done) / Math.max(1, e.total))}%`; break;
+    case "rows": appendRows(e.rows); break;
+    case "row_updated": updateRow(e.row); break;
+    case "scan_done":
+        $("#scan-progress").hidden = true;
+        toast(e.ready ? `${e.ready} torrent(s) prêt(s)${e.errors + e.invalid ? `, ${e.errors + e.invalid} à corriger` : ""}.` :
+            `Analyse terminée : ${e.done} fichier(s), aucun prêt à publier.`, e.ready ? "ok" : "warn");
+        break;
+    case "status": {
+        ui.status = e;
+        const btn = $("#publish-btn");
+        btn.disabled = !e.can_publish;
+        $("#publish-label").textContent = e.sendable ? `Publier ${e.sendable} torrent${e.sendable > 1 ? "s" : ""}` : "Publier";
+        btn.title = !e.connected ? "Connectez-vous pour publier" : e.blocked ? e.blocked : "";
+        $("#scan").disabled = e.scanning || e.publishing;
+        $("#scan").textContent = e.scanning ? "Analyse…" : "Analyser";
+        $("#stop-btn").hidden = !e.publishing;
+        $("#export-btn").disabled = e.scanning || e.publishing;
+        $("#status-line").textContent = e.publishing ? "Publication en cours…" : e.scanning ? "Analyse en cours…" :
+            e.total ? `${e.sendable} prêt(s) sur ${e.total}` : (ui.connected ? `Connecté à ${hostOf(ui.site)}` : "Hors ligne : simulation");
+        if (e.blocked !== undefined && ui.connected) { ui.blocked = e.blocked; modeLine(); }
+        break;
+    }
+    case "publish_started":
+        $("#publish-progress").hidden = false;
+        $("#publish-progress .progress i").style.width = "2%";
+        $("#publish-text").textContent = `0 / ${e.total}`;
+        break;
+    case "publish_progress":
+        $("#publish-progress .progress i").style.width = `${(100 * (e.index - 1)) / e.total}%`;
+        $("#publish-text").textContent = `${e.index} / ${e.total} : ${e.name}`;
+        break;
+    case "publish_done":
+        $("#publish-progress .progress i").style.width = "100%";
+        setTimeout(() => { $("#publish-progress").hidden = true; }, 1200);
+        modal({
+            title: e.stopped ? "Publication arrêtée" : "Publication terminée",
+            body: `<p>${esc(e.summary.charAt(0).toUpperCase() + e.summary.slice(1))}.</p><p>Rapport : <strong>${esc(e.report)}</strong></p>`,
+            actions: [["Voir le journal", () => toggleJournal(true), "ghost left"], ["OK", null, "primary"]],
+        });
+        break;
+    case "create_needs_confirm": {
+        const m = $$("#modal-host .modal").find((x) => x.dataset.kind === "create");
+        modal({
+            title: "Sans adresse d'annonce ?",
+            body: `<p>${ui.connected ? "Le site n'a pas fourni d'adresse d'annonce pour votre compte" : "Vous n'êtes pas connecté"} : le .torrent n'en aura pas. Continuer quand même ?</p>`,
+            actions: [["Annuler"], ["Continuer", () => m?._go(true), "primary"]],
+        });
+        break;
+    }
+    case "create_started": {
+        const m = $$("#modal-host .modal").find((x) => x.dataset.kind === "create");
+        if (m) { $("#c-progress", m).hidden = false; $(".btn--primary", m).disabled = true; }
+        break;
+    }
+    case "create_progress": {
+        const m = $$("#modal-host .modal").find((x) => x.dataset.kind === "create");
+        if (m) { $("#c-bar", m).style.width = `${e.percent}%`; $("#c-text", m).textContent = `${e.index}/${e.count} : ${e.name} (${e.text})`; }
+        break;
+    }
+    case "create_done": {
+        const m = $$("#modal-host .modal").find((x) => x.dataset.kind === "create");
+        closeModal(m);
+        if (e.errors.length) alertModal("Certains .torrent n'ont pas été créés", e.errors.join("\n"));
+        if (e.made) modal({
+            title: `${e.made} .torrent créé${e.made > 1 ? "s" : ""}`,
+            body: `<p>Dans <strong>${esc(e.output)}</strong>. Les analyser maintenant ?</p>`,
+            actions: [["Plus tard"], ["Analyser", () => {
+                if (!S.data_dir && e.data_parent) setPref("data_dir", e.data_parent);
+                scanHere(e.output);
+            }, "primary"]],
+        });
+        if (ui.explorer.path === e.output) openDir(e.output, false);
+        break;
+    }
+    case "update_available":
+        ui.pendingUpdate = e;
+        $("#update-pill").hidden = false;
+        $("#update-pill").textContent = `Version ${e.version} disponible`;
+        toast(`La version ${e.version} de Veldra Upload est disponible.`, "info", [["Voir", () => updateModal(e)]], 9000);
+        break;
+    case "update_none": toast(`Vous avez la dernière version (${e.version}).`, "ok"); break;
+    case "update_progress": {
+        const bar = $("#u-bar");
+        if (bar) { bar.style.width = `${e.percent}%`; $("#u-text").textContent = `Téléchargement… ${e.percent} %`; }
+        break;
+    }
+    case "update_error":
+        $$("#modal-host .modal").filter((x) => x.dataset.kind === "update").forEach(closeModal);
+        alertModal("Mise à jour", e.message);
+        break;
+    case "update_installed":
+        $$("#modal-host .modal").filter((x) => x.dataset.kind === "update").forEach(closeModal);
+        $("#update-pill").hidden = true;
+        modal({
+            title: `Version ${e.version} installée`,
+            body: "<p>Son empreinte a été vérifiée. Redémarrer Veldra Upload maintenant ?</p>",
+            actions: [["Plus tard"], ["Redémarrer", () => send("restartApp"), "primary"]],
+        });
+        break;
+    case "confirm_quit":
+        modal({
+            title: "Quitter maintenant ?",
+            body: "<p>Une publication ou une création de .torrent est en cours. Le fichier en cours sera interrompu.</p>",
+            actions: [["Continuer le travail", null, "primary"], ["Quitter quand même", () => send("forceQuit"), "danger"]],
+        });
+        break;
+    default: break;
+    }
+}
+

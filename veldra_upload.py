@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "1.8.0"
+__version__ = "2.0.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -2157,7 +2157,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list-categories", action="store_true", help="Liste les catégories et attributs du site.")
     parser.add_argument("--offline", action="store_true", help="Aucun appel réseau : catégories locales.")
     parser.add_argument("--demo", action="store_true", help="Démo : équivaut à --offline.")
-    parser.add_argument("--gui", action="store_true", help="Ouvre l'interface graphique (Tkinter).")
+    parser.add_argument("--gui", action="store_true", help="Ouvre l'interface graphique (bureau Veldra).")
+    parser.add_argument(
+        "--classique", dest="classic", action="store_true",
+        help="Avec --gui : ancienne fenêtre Tkinter, sans navigateur intégré.",
+    )
+    parser.add_argument("--verifier-bureau", dest="self_test", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--creer", "--create", dest="create", type=Path, action="append", default=[],
         help="Crée un .torrent pour ce fichier ou dossier (répétable), dans --dir ou le dossier courant.",
@@ -2179,6 +2184,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_stdout()
+
+    if args.self_test:
+        from veldra_desktop import self_test
+
+        return self_test()
+
+    if args.gui and not args.classic:
+        # Interface « bureau » (Qt WebEngine). Sans PySide6 (lancement depuis
+        # les sources sans l'avoir installé), on revient à la fenêtre classique.
+        try:
+            from veldra_desktop import launch_desktop
+        except ImportError as exc:
+            print(f"Interface bureau indisponible ({exc.name or exc}) : fenêtre classique.", file=sys.stderr)
+        else:
+            desktop_visibility: Optional[str] = args.visibility
+            if args.private_only:
+                desktop_visibility = "private"
+            elif args.public_only:
+                desktop_visibility = "public"
+            return launch_desktop(args.dir, visibility=desktop_visibility)
 
     if args.gui:
         # Import paresseux : la ligne de commande ne dépend pas de Tkinter.

@@ -61,6 +61,6 @@
   "qbittorrent_url": null,
   "qbittorrent_username": "",
   "seeders_check_after_upload": true,
-  "tmdb_mode": "off",
+  "tmdb_mode": "site",
   "tmdb_language": "fr-FR"
 }

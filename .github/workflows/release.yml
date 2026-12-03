@@ -45,15 +45,24 @@ jobs:
             exit 1
           fi
 
-      - name: Installer PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller==6.*
+      # Bibliothèques système que Qt (xcb) charge à l'exécution : présentes au
+      # moment de la construction, PyInstaller les embarque dans l'exécutable.
+      - name: Bibliothèques Qt (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+            libegl1 libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libasound2 xvfb
+
+      - name: Installer PyInstaller et Qt
+        run: python -m pip install --upgrade pip pyinstaller==6.* -r requirements-bureau.txt
 
       - name: Construire l'exécutable
         shell: bash
         run: |
-          pyinstaller --onefile --name veldra-upload \
-            --hidden-import veldra_upload_gui --hidden-import veldra_update \
-            --noconfirm veldra_upload.py
+          pyinstaller --noconfirm packaging/veldra-upload.spec
           mv "${{ matrix.built }}" "dist/${{ matrix.asset }}"
 
       - name: Vérifier l'exécutable
@@ -61,6 +70,14 @@ jobs:
         run: |
           "dist/${{ matrix.asset }}" --version
           "dist/${{ matrix.asset }}" --help > /dev/null
+
+      # L'interface bureau doit pouvoir s'importer depuis l'exécutable (Qt
+      # WebEngine et ses bibliothèques sont bien embarqués).
+      - name: Vérifier l'interface bureau (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -c "import veldra_desktop"
+          xvfb-run -a "dist/${{ matrix.asset }}" --verifier-bureau
 
       - uses: actions/upload-artifact@v4
         with:
