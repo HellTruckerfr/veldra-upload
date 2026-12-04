@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.0.2"
+__version__ = "2.1.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -211,6 +211,7 @@ class Config:
     base_url: str = "https://veldra.cc"
     token: str = ""
     default_category: Optional[str] = "autres"
+    category_context: Optional[str] = None
     # Le site accepte 10 publications par minute et par jeton : 6,5 s de pause
     # gardent une marge.
     delay_seconds: float = 6.5
@@ -375,6 +376,7 @@ class BencodeError(ValueError):
 # qui les dépasse est refusé à la publication, donc autant le signaler avant.
 MAX_TORRENT_BYTES = 2_097_152
 MAX_TORRENT_FILES = 20_000
+MAX_PIECE_BYTES = 64 * 1024 * 1024
 MAX_BENCODE_DEPTH = 32
 MAX_ANNOUNCERS = 16
 
@@ -404,7 +406,7 @@ def _bdecode(
         if end < 0:
             raise BencodeError("Entier bencode non terminé.")
         raw = data[index + 1 : end]
-        if re.fullmatch(rb"(?:0|-?[1-9][0-9]*)", raw) is None:
+        if len(raw) > 20 or re.fullmatch(rb"(?:0|-?[1-9][0-9]*)", raw) is None:
             raise BencodeError("Entier bencode mal formé.")
         return int(raw), end + 1
 
@@ -447,7 +449,7 @@ def _bdecode(
         if colon < 0:
             raise BencodeError("Chaîne bencode sans longueur.")
         raw = data[index:colon]
-        if re.fullmatch(rb"(?:0|[1-9][0-9]*)", raw) is None:
+        if len(raw) > 20 or re.fullmatch(rb"(?:0|[1-9][0-9]*)", raw) is None:
             raise BencodeError("Longueur de chaîne mal formée.")
         length = int(raw)
         start = colon + 1
@@ -490,6 +492,8 @@ class TorrentMeta:
     pieces: bytes = field(default=b"", repr=False)
     multi_file: bool = False
     root_name: str = ""
+    file_digest: str = field(default="", repr=False)
+    padding_indexes: frozenset[int] = field(default_factory=frozenset, repr=False)
 
     @property
     def is_public(self) -> bool:
@@ -543,6 +547,8 @@ def _safe_path(segments: list[Any]) -> str:
 
 def _read_files(info: dict[bytes, Any]) -> tuple[int, int]:
     """Retourne (taille totale, nombre de fichiers) après validation."""
+    if b"files" in info and b"length" in info:
+        raise BencodeError("Liste de fichiers ambiguë.")
     if b"files" not in info:
         length = info.get(b"length")
         if not isinstance(length, int) or isinstance(length, bool) or length < 0:
@@ -560,6 +566,9 @@ def _read_files(info: dict[bytes, Any]) -> tuple[int, int]:
         if not isinstance(entry, dict):
             raise BencodeError("Un fichier décrit dans le .torrent est illisible.")
 
+        attr = entry.get(b"attr", b"")
+        if isinstance(attr, bytes) and b"l" in attr:
+            raise BencodeError("Lien symbolique déclaré dans le torrent.")
         path = entry.get(b"path")
         if not isinstance(path, list):
             raise BencodeError("Un fichier décrit dans le .torrent est illisible.")
@@ -585,7 +594,7 @@ def _read_pieces(info: dict[bytes, Any], total_size: int) -> tuple[int, int]:
     if (
         not isinstance(piece_length, int)
         or isinstance(piece_length, bool)
-        or piece_length <= 0
+        or not 0 < piece_length <= MAX_PIECE_BYTES
     ):
         raise BencodeError("Le fichier .torrent ne déclare pas de taille de pièce valide.")
 
@@ -672,7 +681,12 @@ def read_torrent(path: Path) -> TorrentMeta:
     Toute anomalie lève `BencodeError` avec un message lisible ; l'appelant la
     transforme en avertissement rouge plutôt qu'en simple « illisible ».
     """
-    data = path.read_bytes()
+    if path.is_symlink():
+        raise BencodeError("Les liens symboliques .torrent sont refusés.")
+    try:
+        data = read_regular_file(path, MAX_TORRENT_BYTES)
+    except ValueError as exc:
+        raise BencodeError(str(exc)) from exc
 
     if not data:
         raise BencodeError("Le fichier .torrent est vide.")
@@ -722,6 +736,7 @@ def read_torrent(path: Path) -> TorrentMeta:
         pad_indices=frozenset(pads),
         root_name=info[b"name"].decode("utf-8"),
         files=entries,
+        padding_indexes=frozenset(pads),
         pieces=info[b"pieces"],
         multi_file=b"files" in info,
         path=path,
@@ -734,6 +749,7 @@ def read_torrent(path: Path) -> TorrentMeta:
         announce_urls=announce_urls,
         piece_length=piece_length,
         piece_count=piece_count,
+        file_digest=hashlib.sha256(data).hexdigest(),
     )
 
 
@@ -951,18 +967,24 @@ def upload_torrent(
     for attribute in attributes:
         fields.append(("attributes[]", str(attribute)))
 
-    files: list[tuple[str, str, bytes, str]] = [
-        ("torrent", meta.path.name, meta.path.read_bytes(), "application/x-bittorrent"),
-    ]
+    try:
+        torrent_bytes = read_regular_file(meta.path, MAX_TORRENT_BYTES)
+        if meta.file_digest and hashlib.sha256(torrent_bytes).hexdigest() != meta.file_digest:
+            raise ValueError("Le .torrent a changé depuis l’analyse. Relancez l’analyse.")
+        files: list[tuple[str, str, bytes, str]] = [
+            ("torrent", meta.path.name, torrent_bytes, "application/x-bittorrent"),
+        ]
 
-    if nfo_path is not None and is_safe_sidecar(nfo_path, MAX_NFO_BYTES):
-        files.append(("nfo", nfo_path.name, nfo_path.read_bytes(), "text/plain"))
+        if nfo_path is not None and is_safe_sidecar(nfo_path, MAX_NFO_BYTES):
+            files.append(("nfo", nfo_path.name, read_regular_file(nfo_path, MAX_NFO_BYTES), "text/plain"))
 
-    for screenshot in screenshot_paths:
-        if not is_safe_sidecar(screenshot, MAX_SCREENSHOT_BYTES):
-            continue
-        guessed = mimetypes.guess_type(screenshot.name)[0] or "application/octet-stream"
-        files.append(("screenshots[]", screenshot.name, screenshot.read_bytes(), guessed))
+        for screenshot in screenshot_paths:
+            if not is_safe_sidecar(screenshot, MAX_SCREENSHOT_BYTES):
+                continue
+            guessed = mimetypes.guess_type(screenshot.name)[0] or "application/octet-stream"
+            files.append(("screenshots[]", screenshot.name, read_regular_file(screenshot, MAX_SCREENSHOT_BYTES), guessed))
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
 
     content_type, body = _multipart(fields, files)
     url = config.base_url + "/api/v1/torrents"
@@ -1049,6 +1071,32 @@ def load_csv_overrides(path: Optional[Path]) -> dict[str, dict[str, str]]:
         raise SystemExit(f"CSV introuvable : {path}")
 
     overrides: dict[str, dict[str, str]] = {}
+    if path.suffix.lower() == ".json":
+        try:
+            manifest = json.loads(read_regular_file(path, 8 * 1024 * 1024).decode("utf-8-sig"))
+            if not isinstance(manifest, dict) or manifest.get("version") != 1 or not isinstance(manifest.get("releases"), list):
+                raise ValueError("format de lot inconnu")
+            for release in manifest["releases"]:
+                torrent = release.get("torrent")
+                if not torrent:
+                    continue
+                digest = str(torrent.get("infoHash", "")).lower()
+                if not re.fullmatch(r"[a-f0-9]{40}", digest):
+                    raise ValueError("info-hash invalide")
+                key = "hash:" + digest
+                if key in overrides:
+                    raise ValueError("info-hash en double")
+                attributes = release.get("attributsVeldra") or {}
+                tokens = [f"{group}:{value}" for group, values in attributes.items() for value in values]
+                overrides[key] = {"title": str(release.get("titre") or ""),
+                                  "category": str(release.get("categorie") or ""),
+                                  "description": str(release.get("description") or ""),
+                                  "tmdb_id": str(release.get("tmdbId") or ""),
+                                  "imdb_id": str(release.get("imdbId") or ""),
+                                  "attributes": ",".join(tokens)}
+            return overrides
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise SystemExit("Lot JSON de préparation invalide.") from exc
 
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -1139,8 +1187,8 @@ def _parse_group(raw: Any, *, required: Optional[bool] = None) -> Optional[Attri
         id=_int_or_none(raw.get("id")),
         slug=_slug(str(raw.get("slug") or raw.get("name") or "")),
         name=str(raw.get("name") or raw.get("slug") or ""),
-        required=bool(raw.get("required", raw.get("is_required", False))) if required is None else required,
-        multiple=bool(raw.get("multiple", raw.get("is_multiple", True))),
+        required=raw.get("required", raw.get("is_required", False)) is not False if required is None else required,
+        multiple=raw.get("multiple", raw.get("is_multiple", False)) is True,
     )
 
     for value in raw.get("values") or raw.get("options") or []:
@@ -1179,7 +1227,7 @@ def _parse_category(raw: Any) -> Optional[Category]:
         slug=_slug(str(raw.get("slug") or "")),
         name=str(raw.get("name") or raw.get("slug") or category_id),
         parent=_int_or_none(raw.get("parent")),
-        can_upload=raw.get("can_upload") is not False,
+        can_upload=raw.get("can_upload") is True,
     )
 
     seen: dict[str, AttributeGroup] = {}
@@ -1253,7 +1301,8 @@ class Catalog:
         if not value:
             return None
         if value.isdigit():
-            return int(value)
+            category_id = int(value)
+            return category_id if category_id in self.categories or self.offline else None
         return self.by_slug.get(_slug(value)) or self.by_name.get(value.lower())
 
     def slug_for(self, category_id: int) -> str:
@@ -1267,6 +1316,7 @@ def resolve_category_id(
     cli_category: Optional[str],
     title: str,
     catalog: Catalog,
+    meta: Optional[TorrentMeta] = None,
 ) -> int:
     if cli_category:
         found = catalog.lookup(cli_category)
@@ -1291,6 +1341,34 @@ def resolve_category_id(
         except re.error:
             continue
 
+    parsed = tmdb.parse_release_name(title)
+    pack_marker = bool(meta is not None and meta.multi_file and
+                       re.search(r"(?i)\b(?:int[eé]grale|complete|série complète)\b", title))
+    if parsed.kind == "tv" or pack_marker or (meta is not None and pack_seasons(meta)):
+        found = catalog.lookup("series")
+        if found is not None:
+            return found
+    if config.category_context:
+        found = catalog.lookup(config.category_context)
+        if found is not None:
+            return found
+    if parsed.year and re.search(
+        r"(?i)\b(?:480p|576p|720p|1080[pi]|2160p|4k|blu[._ -]?ray|web[._ -]?(?:dl|rip)|dvd[._ -]?rip)\b",
+        title,
+    ):
+        found = catalog.lookup("films")
+        if found is not None:
+            return found
+
+    if meta is not None:
+        directories = {_slug(part) for part in meta.path.parent.parts}
+        for names, slug in (({"tv-shows", "series", "animes", "anime"}, "series"),
+                            ({"movies", "films"}, "films")):
+            if directories & names:
+                found = catalog.lookup(slug)
+                if found is not None:
+                    return found
+
     if config.default_category:
         found = catalog.lookup(str(config.default_category))
         if found is not None:
@@ -1303,12 +1381,204 @@ def _split_list(value: str) -> list[str]:
     return [part.strip() for part in re.split(r"[,;|]", value) if part.strip()]
 
 
+def mask_announce(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        if parsed.hostname:
+            return f"{parsed.scheme}://{parsed.hostname}/…"
+    except ValueError:
+        pass
+    return "Adresse masquée"
+
+
+BLURAY_SOURCE_PATTERN = r"(?i)\bblu[._ -]?ray\b"
+PACK_VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".m2ts", ".mov", ".webm"}
+
+
+def pack_videos(meta: TorrentMeta) -> list[tuple[str, ...]]:
+    return [parts for index, (parts, _) in enumerate(meta.files)
+            if index not in meta.padding_indexes and parts
+            and Path(parts[-1]).suffix.lower() in PACK_VIDEO_EXTENSIONS
+            and not any(re.search(r"(?i)\b(?:sample|samples|trailer|trailers)\b", re.sub(r"[._-]", " ", part)) for part in parts)]
+
+
+def pack_seasons(meta: TorrentMeta) -> set[int]:
+    if not meta.multi_file:
+        return set()
+    return {
+        parsed.season for part in [meta.root_name, *(part for parts in pack_videos(meta) for part in parts)]
+        if (parsed := tmdb.parse_release_name(part)).season is not None
+    }
+
+
+def pack_episode_map(meta: TorrentMeta) -> dict[int, set[int]]:
+    episodes: dict[int, set[int]] = {}
+    for parts in pack_videos(meta):
+        parsed = tmdb.parse_release_name(parts[-1])
+        season, episode = parsed.season, parsed.episode
+        if episode is None:
+            marker = re.search(r"(?i)(?:^|[ ._-])(?:E|EP|Episode|Épisode)[ ._-]*(\d{1,3})(?=$|[ ._-])", parts[-1])
+            if marker:
+                episode = int(marker[1])
+        if season is None:
+            for parent in reversed((meta.root_name, *parts[:-1])):
+                season = tmdb.parse_release_name(parent).season
+                if season is not None:
+                    break
+        if season is not None and episode is not None:
+            episodes.setdefault(season, set()).add(episode)
+    return episodes
+
+
+def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None) -> str:
+    """Never claim a complete season from its name or number of files alone."""
+    videos = pack_videos(meta)
+    if not videos:
+        return ""
+    if re.search(r"(?i)\b(?:int[eé]grale|s[eé]rie[._ -]+compl[eè]te)\b", title):
+        return "Série complète"
+    seasons = pack_seasons(meta)
+    episodes = pack_episode_map(meta)
+    if len(videos) == 1 and sum(map(len, episodes.values())) == 1:
+        return "Épisode"
+    if season_counts and len(seasons) == 1:
+        season = next(iter(seasons))
+        count = season_counts.get(season)
+        if count and episodes.get(season) == set(range(1, count + 1)) and len(videos) >= count:
+            return "Saison complète"
+        if count and episodes.get(season):
+            return "Pack en cours"
+    if len(seasons) > 1:
+        return "Plusieurs saisons"
+    if re.search(r"(?i)\b(?:saison[._ -]+compl[eè]te|complete[._ -]+season)\b", title):
+        return "Saison complète"
+    return "Pack en cours"
+
+
+def suggest_veldra_title(item: PreviewItem) -> str:
+    """Propose un titre affiché au format Actuel à partir des informations connues."""
+    if item.category_slug not in {"films", "series"}:
+        return ""
+    original = re.sub(r"(?i)\.(?:torrent|mkv|mp4|avi|m4v|ts|mov|webm)$", "", item.title.strip())
+    parsed = tmdb.parse_release_name(original)
+    title = unicodedata.normalize("NFKD", parsed.query).encode("ascii", "ignore").decode("ascii")
+    title = ".".join(re.findall(r"[A-Za-z0-9]+", title))
+    if not title:
+        return ""
+    attributes = dict(label.split(" : ", 1) for label in item.attribute_labels if " : " in label)
+    marker = ""
+    if item.category_slug == "films" and parsed.year:
+        marker = str(parsed.year)
+    elif item.category_slug == "series":
+        if attributes.get("Découpage") == "Série complète":
+            marker = "Integrale"
+        elif attributes.get("Découpage") == "Saison complète" and item.meta and len(seasons := pack_seasons(item.meta)) == 1:
+            marker = f"S{next(iter(seasons)):02d}"
+        elif parsed.season:
+            marker = f"S{parsed.season:02d}"
+            if parsed.episode:
+                marker += f"E{parsed.episode:02d}"
+
+    def token(pattern: str) -> str:
+        found = re.search(pattern, original, re.IGNORECASE)
+        return found[0] if found else ""
+
+    language = token(r"\b(?:MULTi|FRENCH)[._ -](?:VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
+    if language:
+        language = re.sub(r"^MULTI", "MULTi", language.upper()).replace("_", ".").replace(" ", ".")
+    else:
+        language = attributes.get("Langue audio", "").split(" (", 1)[0]
+    resolution = token(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b").lower()
+    resolution = resolution or attributes.get("Résolution", "").split(" / ")[-1]
+    source = attributes.get("Source", "") or token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|Blu[._ -]?Ray|BDRip|HDTV|DVDRip)\b")
+    source = {"webdl": "WEB-DL", "webrip": "WEBRip", "bluray": "BluRay", "bdrip": "BDRip",
+              "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(re.sub(r"[._ -]", "", source.lower()), source)
+    codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC)\b")
+    codec = re.sub(r"[._ -]", "", codec)
+    if not codec:
+        codec = item.detected_video_codec
+    team = re.search(r"(?i)(?:x26[45]|h26[45]|av1|hevc)-([A-Za-z0-9][A-Za-z0-9_-]*)$", original)
+    parts = [title, marker, language, resolution, source, codec]
+    proposed = ".".join(part for part in parts if part)
+    return proposed + (f"-{team[1]}" if team else "")
+
+
+def pack_attribute_hints(meta: TorrentMeta, title: str, *, series_pack: bool = True, season_counts=None) -> dict[str, str]:
+    videos = pack_videos(meta)
+    if not meta.multi_file or not videos:
+        return {}
+    hints = {}
+    if series_pack:
+        hints["decoupage"] = infer_series_pack(meta, title, season_counts)
+
+    resolution_pattern = r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b"
+    resolutions = [set(re.findall(resolution_pattern, p[-1].lower())) for p in videos]
+    resolution_tags = set.union(*resolutions)
+    if all(len(values) == 1 for values in resolutions):
+        hints["resolution"] = next(iter(resolution_tags)) if len(resolution_tags) == 1 else "Variable"
+    elif series_pack:
+        title_resolution = set(re.findall(resolution_pattern, title.lower()))
+        if len(title_resolution) == 1 and resolution_tags <= title_resolution:
+            hints["resolution"] = next(iter(title_resolution))
+
+    source_patterns = (
+        (r"(?i)\buhd[._ -]+blu[._ -]?ray\b", "UHD BluRay"),
+        (r"(?i)\bblu[._ -]?ray[._ -]+remux\b", "BluRay Remux"),
+        (BLURAY_SOURCE_PATTERN, "BluRay"),
+        (r"(?i)\bweb[._ -]?dl\b", "WEB-DL"),
+        (r"(?i)\bweb[._ -]?rip\b", "WEBRip"),
+        (r"(?i)\bbdrip\b", "BDRip"),
+    )
+    sources = {
+        next((label for pattern, label in source_patterns if re.search(pattern, parts[-1])), None)
+        for parts in videos
+    }
+    confirmed_sources = sources - {None}
+    title_source = next((label for pattern, label in source_patterns if re.search(pattern, title)), None)
+    if len(sources) == 1 and confirmed_sources:
+        hints["source"] = next(iter(confirmed_sources))
+    elif series_pack and title_source and confirmed_sources <= {title_source}:
+        hints["source"] = title_source
+
+    if not series_pack:
+        return hints
+    audio_patterns = (
+        (r"(?i)\bMULTI\b", "MULTi"),
+        (r"(?i)\b(?:TRUEFRENCH|VFF)\b", "VFF (France)"),
+        (r"(?i)\bVOST[._ -]?FR\b", "VOSTFR"),
+        (r"(?i)\bVFQ\b", "VFQ (Québec)"),
+        (r"(?i)\bVFI\b", "VFI"),
+    )
+    languages = {
+        next((label for pattern, label in audio_patterns if re.search(pattern, parts[-1])), None)
+        for parts in videos
+    }
+    known_languages = languages - {None}
+    title_language = next((label for pattern, label in audio_patterns if re.search(pattern, title)), None)
+    if len(languages) == 1 and known_languages:
+        hints["langue-audio"] = next(iter(known_languages))
+    elif title_language and known_languages <= {title_language}:
+        hints["langue-audio"] = title_language
+    return hints
+
+
+class MissingAttributes(ValueError):
+    def __init__(self, missing: list[str], ids: list[int], labels: list[str]) -> None:
+        super().__init__("attribut obligatoire manquant : " + ", ".join(missing)
+                         + " (double-cliquez sur la ligne pour le choisir)")
+        self.ids = ids
+        self.labels = labels
+
+
 def resolve_attributes(
     config: Config,
     override: Optional[dict[str, str]],
     title: str,
     category_id: int,
     catalog: Catalog,
+    meta: Optional[TorrentMeta] = None,
+    pack_kind: Optional[str] = None,
+    season_counts: Optional[dict[int, int]] = None,
     auto: Optional["attrs.Detection"] = None,
 ) -> tuple[list[int], list[str]]:
     """Résout les attributs d'un envoi et vérifie les attributs obligatoires.
@@ -1336,6 +1606,8 @@ def resolve_attributes(
             continue
 
     category = catalog.categories.get(category_id)
+    if category is None and not catalog.offline:
+        raise ValueError(f"catégorie inconnue : {category_id}")
     groups = category.groups if category else []
 
     ids: list[int] = []
@@ -1398,18 +1670,58 @@ def resolve_attributes(
                 raise ValueError(f"attribut ambigu : {token} (précisez groupe:valeur)")
             value_id = matches[0]
 
+        group = group_of(value_id)
+        if catalog.has_attribute_info and group is None:
+            raise ValueError(f"attribut inconnu pour cette catégorie : {value_id}")
+        if pack_kind and group is not None and group.slug == "decoupage":
+            continue  # le découpage d'un pack est fixé par l'analyse du pack
         add(value_id, origin)
+
+    for group in groups:
+        if group.id is not None and not group.multiple and len(chosen_by_group.get(group.id, [])) > 1:
+            raise ValueError(f"un seul choix possible pour l'attribut « {group.label} »")
+
+    hints = (pack_attribute_hints(meta, title, series_pack=bool(category and category.slug == "series"), season_counts=season_counts)
+             if meta is not None and meta.multi_file else {})
+    if pack_kind:
+        hints["decoupage"] = pack_kind
+    elif category and category.slug == "series" and meta is not None and not meta.multi_file and tmdb.parse_release_name(title).episode is not None:
+        hints["decoupage"] = "Épisode"
+    if (meta is None or not meta.multi_file) and re.search(BLURAY_SOURCE_PATTERN, title):
+        hints["source"] = "BluRay"
+    if category and category.slug in {"films", "series"}:
+        if meta is None or not meta.multi_file:
+            resolutions = set(re.findall(r"(?i)\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b", title.lower()))
+            if len(resolutions) == 1:
+                hints.setdefault("resolution", next(iter(resolutions)))
+            for pattern, label in ((r"(?i)\bWEB[._ -]?DL\b", "WEB-DL"), (r"(?i)\bWEB[._ -]?RIP\b", "WEBRip")):
+                if re.search(pattern, title):
+                    hints.setdefault("source", label)
+                    break
+        if not hints.get("source") and re.search(r"(?i)\bWEB\b(?![._ -]*(?:DL|RIP)\b)", title):
+            hints["source"] = "WEB — non précisé"
+    if hints:
+        for group in groups:
+            name_hint = hints.get(group.slug)
+            if not name_hint or any(vid in group.values for vid in ids):
+                continue
+            canonical = _slug(name_hint).replace("-", "")
+            aliases = {canonical, "4k2160p"} if canonical == "2160p" else {canonical}
+            matches = [
+                (vid, name) for vid, (slug, name) in group.values.items()
+                if aliases.intersection((slug.replace("-", ""), _slug(name).replace("-", "")))
+            ]
+            if len(matches) == 1:
+                add(matches[0][0], "auto, pack" if meta is not None and meta.multi_file else "auto, nom")
 
     if auto is not None:
         for group in groups:
             if group.id is None or chosen_by_group.get(group.id):
                 continue
+            if pack_kind and group.slug == "decoupage":
+                continue
             for value_id in auto.by_group.get(group.id, []):
                 add(value_id, f"auto, {auto.sources.get(value_id, 'nom')}")
-
-    for group in groups:
-        if group.id is not None and not group.multiple and len(chosen_by_group.get(group.id, [])) > 1:
-            raise ValueError(f"un seul choix possible pour l'attribut « {group.label} »")
 
     missing: list[str] = []
     for group in groups:
@@ -1423,10 +1735,7 @@ def resolve_attributes(
             # moins un attribut ; le serveur fera le contrôle exact.
             missing.append(group.label)
     if missing:
-        raise ValueError(
-            "attribut obligatoire manquant : " + ", ".join(missing)
-            + " (double-cliquez sur la ligne pour le choisir)"
-        )
+        raise MissingAttributes(missing, ids, labels)
 
     return ids, labels
 
@@ -1455,7 +1764,7 @@ def build_description(
     if not text:
         sidecar = meta.path.with_suffix(".txt")
         if is_safe_sidecar(sidecar, MAX_TEXT_SIDECAR_BYTES):
-            candidate = sidecar.read_text(encoding="utf-8", errors="replace").strip()
+            candidate = read_regular_file(sidecar, MAX_TEXT_SIDECAR_BYTES).decode("utf-8", "replace").strip()
             if len(candidate) >= DESCRIPTION_MIN_LENGTH:
                 text = candidate
                 source = f"fichier {sidecar.name}"
@@ -1491,6 +1800,25 @@ def build_description(
 MAX_TEXT_SIDECAR_BYTES = 256 * 1024
 MAX_NFO_BYTES = 1024 * 1024
 MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+
+
+def read_regular_file(path: Path, maximum: int) -> bytes:
+    """Lit un fichier borné, en refusant les liens et les remplacements pendant l’ouverture."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("Fichier non ordinaire refusé.")
+    if before.st_size > maximum:
+        raise ValueError("Fichier trop volumineux (taille maximale dépassée).")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        current = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(current.st_mode) or
+                (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)):
+            raise ValueError("Le fichier a changé pendant son ouverture.")
+        content = handle.read(maximum + 1)
+    if len(content) > maximum:
+        raise ValueError("Fichier trop volumineux (taille maximale dépassée).")
+    return content
 
 
 def is_safe_sidecar(path: Path, max_bytes: int) -> bool:
@@ -1557,6 +1885,9 @@ class PreviewItem:
     description: str = ""
     nfo: Optional[Path] = None
     screenshots: list[Path] = field(default_factory=list)
+    attribute_input: str = ""
+    detected_video_codec: str = ""
+    tmdb_season_counts: dict[int, int] = field(default_factory=dict)
     attribute_ids: list[int] = field(default_factory=list)
     attribute_labels: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -1564,6 +1895,7 @@ class PreviewItem:
     tmdb_note: str = ""
     error: Optional[str] = None
     invalid_format: bool = False
+    category_error: Optional[str] = None
 
 
 def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
@@ -1594,6 +1926,8 @@ def build_preview(
     overrides: dict[str, dict[str, str]],
     forced_category: Optional[str],
     catalog: Catalog,
+    *,
+    pack_kind: Optional[str] = None,
 ) -> PreviewItem:
     """Analyse un .torrent et résout titre, catégorie, description et annexes.
 
@@ -1613,7 +1947,11 @@ def build_preview(
         return item
 
     meta = item.meta
-    override = find_override(relative, overrides)
+    override = overrides.get("hash:" + meta.info_hash.lower()) or find_override(relative, overrides)
+    if override:
+        item.attribute_input = ",".join(
+            override[key] for key in ("attributes", "attributs") if override.get(key)
+        )
 
     # Titre : CSV > nom interne du torrent > nom de fichier. Le serveur borne
     # le titre à 255 caractères.
@@ -1639,6 +1977,8 @@ def build_preview(
         for key in ("team_id", "tmdb_id", "imdb_id", "tvdb_id"):
             if override.get(key):
                 extra[key] = override[key]
+        if override.get("tmdb_type") in {"movie", "tv"}:
+            extra["tmdb_type"] = override["tmdb_type"]
         for key in ("is_freeleech", "is_exclusive", "show_uploader"):
             if override.get(key):
                 extra[key] = override[key].lower() in ("1", "true", "oui", "yes", "on")
@@ -1650,37 +1990,52 @@ def build_preview(
         item.error = str(exc)
         return item
 
-    try:
-        item.category_id = resolve_category_id(
-            config, override, forced_category, item.title, catalog
-        )
-    except ValueError as exc:
-        item.error = str(exc)
-        return item
+    validate_preview_category(item, config, override, forced_category, catalog, pack_kind=pack_kind)
+    return item
 
-    item.category_slug = catalog.slug_for(item.category_id)
 
-    category = catalog.categories.get(item.category_id)
-    if category is not None and not category.can_upload:
-        item.error = f"publication interdite dans la catégorie « {category.name} » pour ce compte"
-        return item
+def validate_preview_category(item, config, override, forced_category, catalog, *, pack_kind=None) -> None:
+    if item.error and item.error != item.category_error:
+        return
+    item.error = item.category_error = None
+    item.category_id = None
+    item.category_slug = ""
+    item.attribute_ids = []
+    item.attribute_labels = []
+    item.extra.pop("attributes", None)
 
     detection = detect_attributes(config, item, catalog) if config.auto_attributes else None
     try:
+        item.category_id = resolve_category_id(config, override, forced_category, item.title, catalog, item.meta)
+        item.category_slug = catalog.slug_for(item.category_id)
+        category = catalog.categories.get(item.category_id)
+        if category is not None and not category.can_upload:
+            raise ValueError(f"publication interdite dans la catégorie « {category.name} » pour ce compte")
         item.attribute_ids, item.attribute_labels = resolve_attributes(
-            config, override, item.title, item.category_id, catalog, detection
+            config, override, item.title, item.category_id, catalog, item.meta, auto=detection,
+            pack_kind=pack_kind if item.meta and item.meta.multi_file and item.category_slug == "series" else None,
+            season_counts=item.tmdb_season_counts,
         )
+    except MissingAttributes as exc:
+        item.attribute_ids, item.attribute_labels = exc.ids, exc.labels
+        item.error = item.category_error = str(exc)
+        return
     except ValueError as exc:
-        item.error = str(exc)
-        return item
+        item.error = item.category_error = str(exc)
+        return
 
     item.extra["attributes"] = item.attribute_ids
-    return item
 
 
 # ---------------------------------------------------------------------------
 # État local (reprise)
 # ---------------------------------------------------------------------------
+
+
+def scoped_state_path(path: Path, site: str, username: str) -> Path:
+    """Do not reuse upload history across sites or accounts."""
+    identity = hashlib.sha256((site.rstrip("/") + "\0" + username).encode("utf-8")).hexdigest()[:24]
+    return path.with_name(f"{path.stem}-{identity}{path.suffix}")
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -1824,19 +2179,32 @@ def _is_template_description(item: PreviewItem, config: Config) -> bool:
     return item.description == template
 
 
+def _tmdb_release(item: PreviewItem) -> tmdb.ParsedName:
+    parsed = tmdb.parse_release_name(item.meta.name)
+    if item.category_slug == "series":
+        parsed.kind = "tv"
+    return parsed
+
+
+def _can_enrich_tmdb(item: PreviewItem, config: Config) -> bool:
+    return (
+        item.meta is not None
+        and (not item.error or item.error.startswith("attribut obligatoire manquant :"))
+        and tmdb.category_wants_tmdb(item.category_slug, config.tmdb_categories)
+    )
+
+
 def apply_site_tmdb(item: PreviewItem, config: Config) -> None:
     """Mode « le site interroge TMDB » : prépare l'envoi de `tmdb_lookup`.
 
     Une description automatique est retirée pour que le site la remplace par
     celle de TMDB ; elle est gardée en secours si le site ne trouve rien.
     """
-    if item.meta is None or item.error or config.tmdb_mode != "site":
-        return
-    if not tmdb.category_wants_tmdb(item.category_slug, config.tmdb_categories):
+    if config.tmdb_mode != "site" or not _can_enrich_tmdb(item, config):
         return
     item.extra["tmdb_lookup"] = True
     if not item.extra.get("tmdb_id"):
-        item.extra["tmdb_type"] = tmdb.parse_release_name(item.meta.name).kind
+        item.extra["tmdb_type"] = _tmdb_release(item).kind
     if _is_template_description(item, config):
         item.extra["_fallback_description"] = item.description
         item.description = ""
@@ -1856,16 +2224,16 @@ def apply_tmdb(
     n'est remplacée que si elle vient du gabarit automatique : une description
     écrite par l'utilisateur (CSV ou .txt) reste prioritaire.
     """
-    if client is None or item.meta is None or item.error:
+    if client is None or not _can_enrich_tmdb(item, config):
         return
-    if not tmdb.category_wants_tmdb(item.category_slug, config.tmdb_categories):
-        return
-    override = find_override(relative, overrides) if (overrides and relative) else None
+    override = (overrides.get("hash:" + item.meta.info_hash.lower()) or (find_override(relative, overrides) if relative else None)) if overrides else None
     if override and override.get("tmdb_id"):
+        item.extra["tmdb_lookup"] = True
+        item.extra.setdefault("tmdb_type", _tmdb_release(item).kind)
         item.tmdb_note = "fiche TMDB fournie par le CSV"
         return
 
-    parsed = tmdb.parse_release_name(item.meta.name)
+    parsed = _tmdb_release(item)
     try:
         match = client.search(parsed)
     except tmdb.TmdbError as exc:
@@ -1876,6 +2244,8 @@ def apply_tmdb(
         return
 
     item.extra["tmdb_id"] = match.tmdb_id
+    if match.kind == "tv":
+        item.tmdb_season_counts = match.season_counts
     if match.imdb_id and not item.extra.get("imdb_id"):
         item.extra["imdb_id"] = match.imdb_id
     if match.tvdb_id and not item.extra.get("tvdb_id"):
@@ -1996,14 +2366,18 @@ class AccountStatus:
 
 
 def fetch_account(config: Config) -> AccountStatus:
-    """Lit /api/v1/moi ; un échec n'empêche rien (le site refusera s'il le faut)."""
+    """Lit /api/v1/moi ; une réponse non vérifiable bloque la publication."""
+    unavailable = AccountStatus(upload_allowed=False, message="Impossible de vérifier les droits du compte via l’API. Reconnectez-vous.")
     try:
         status, payload = _request("GET", config.base_url + "/api/v1/moi", config.token, config.timeout_seconds)
     except TransportError:
-        return AccountStatus()
+        return unavailable
     if status != 200:
-        return AccountStatus()
-    return AccountStatus.from_payload(_error_payload(payload))
+        return unavailable
+    account = AccountStatus.from_payload(_error_payload(payload))
+    if not account.username or account.upload_allowed is None or account.token_scopes is None:
+        return unavailable
+    return account
 
 
 # Refus qui vaudront pour tous les fichiers du lot : inutile de continuer.
@@ -2033,9 +2407,14 @@ def check_seeders_after_upload(config: Config, torrent_ids: list[Any]) -> dict[A
     return result
 
 
-def discover_torrents(directory: Path, recursive: bool) -> list[Path]:
+def discover_torrents(directory: Path, recursive: bool, *, cancel=None) -> list[Path]:
     pattern = "**/*.torrent" if recursive else "*.torrent"
-    return sorted(p for p in directory.glob(pattern) if p.is_file())
+    paths = []
+    for path in directory.glob(pattern):
+        seed.check_cancel(cancel)
+        if path.is_file():
+            paths.append(path)
+    return sorted(paths)
 
 
 def fetch_catalog(config: Config) -> Catalog:
@@ -2050,6 +2429,8 @@ def fetch_catalog(config: Config) -> Catalog:
                 "(--category 3, colonne category du CSV)."
             )
         raise SystemExit("Aucune catégorie reçue du site : vérifiez l'URL et le jeton.")
+    if len(catalog.categories) != len(items) or any(category.id <= 0 for category in catalog.categories.values()):
+        raise SystemExit("Le catalogue renvoyé par le site contient des identifiants manquants ou en double.")
     return catalog
 
 
@@ -2108,7 +2489,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--file", type=Path, action="append", default=[], help="Fichier .torrent précis (répétable).")
     parser.add_argument("--config", type=Path, default=Path("config.json"), help="Configuration JSON.")
     parser.add_argument("--csv", type=Path, help="CSV de surcharge (titre, catégorie, description…).")
-    parser.add_argument("--state", type=Path, default=Path("state.json"), help="État de reprise.")
+    parser.add_argument("--state", type=Path, default=None, help="État de reprise explicite (par défaut, séparé par compte et site).")
     parser.add_argument("--report", type=Path, help="Rapport CSV (défaut : upload-report-<date>.csv).")
     parser.add_argument("--category", help="Force la catégorie (slug ou id) pour tout l'import.")
     visibility_group = parser.add_mutually_exclusive_group()
@@ -2260,7 +2641,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         tmdb_lookup = None if args.offline else tmdb_client(config)
     except tmdb.TmdbError as exc:
-        print(f"TMDB : {exc} (VELDRA_TMDB_KEY, tmdb_key ou fichier tmdb.key)", file=sys.stderr)
+        print(f"TMDB : {exc} (VELDRA_TMDB_KEY ou clé mémorisée)", file=sys.stderr)
         return 2
     try:
         seeding = seed_settings(config)
@@ -2310,6 +2691,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Aucun fichier .torrent à traiter.", file=sys.stderr)
         return 2
 
+    account = None if args.offline else fetch_account(config)
+    if args.state is None:
+        args.state = scoped_state_path(Path("state.json"), config.base_url, account.username) if account and account.username else Path("state-offline.json")
     overrides = load_csv_overrides(args.csv)
     state = load_state(args.state)
     uploads: dict[str, Any] = state["uploads"]
@@ -2333,6 +2717,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             and (args.force or item.meta.info_hash not in uploads)
         ):
             apply_tmdb(item, config, tmdb_lookup, overrides, relative)
+            if item.tmdb_season_counts:
+                override = overrides.get("hash:" + item.meta.info_hash.lower()) or find_override(relative, overrides)
+                validate_preview_category(item, config, override, args.category, catalog)
         apply_site_tmdb(item, config)
         items.append(item)
 
@@ -2368,8 +2755,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Seed       : {_seed_label(seeding)}")
     print("-" * 70)
 
-    if not args.offline:
-        account = fetch_account(config)
+    if account is not None:
         blocked = account.blocking_reason()
         if account.username:
             label = f" ({account.role_label})" if account.role_label else ""
@@ -2697,7 +3083,9 @@ class _StopBatch(Exception):
 
 def _seed_label(settings: seed.SeedSettings) -> str:
     parts: list[str] = []
-    if settings.mode != "off" and settings.data_dir is not None:
+    if settings.mode != "off" and settings.remote_verify is not None:
+        parts.append(f"vérification {settings.mode} via SFTP")
+    elif settings.mode != "off" and settings.data_dir is not None:
         parts.append(f"données {settings.mode} dans {settings.data_dir}")
     if settings.client is not None:
         parts.append(f"qBittorrent {settings.client.url}")
@@ -2777,6 +3165,9 @@ def run_update(install: bool, assume_yes: bool) -> int:
 def entrypoint() -> None:
     """Point d'entrée des exécutables : sans argument, ouvre l'interface."""
     argv = sys.argv[1:]
+    if argv == ["--fusion-bridge"]:
+        from fusion_engine import main as fusion_main
+        sys.exit(fusion_main())
     if getattr(sys, "frozen", False):
         try:
             import veldra_update

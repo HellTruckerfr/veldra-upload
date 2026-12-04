@@ -320,7 +320,7 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.write_torrent("b.torrent", self.valid_info(name=b"B"))
         server = FakeServer([(403, {"error": "nouveau_membre", "reason": "nouveau_membre",
                                     "message": "Pas encore.", "wait_seconds": 3600})])
-        server.account = {"username": "x"}  # ancien site : pas d'information de grade
+        server.account = MEMBER  # compte autorisé au départ, refus lors de la publication
         code, _, err = self.run_cli(server, *self.args("--envoyer", "--oui"))
         self.assertEqual(server.post_calls, 1)
         self.assertIn("Lot arrêté", err)
@@ -563,3 +563,21 @@ class CsvSafetyTests(unittest.TestCase):
                 writer.writerow(core.csv_safe_row(["a.torrent", "=Titre"]))
             overrides = core.load_csv_overrides(path)
         self.assertEqual(overrides["a.torrent"]["title"], "=Titre")
+
+class SecurityRegressionTests(unittest.TestCase):
+    def test_category_permission_requires_explicit_true(self):
+        for value in (False, 0, "false", None, 1, "true"):
+            self.assertFalse(core._parse_category({"id": 1, "can_upload": value}).can_upload)
+        self.assertFalse(core._parse_category({"id": 1}).can_upload)
+        self.assertTrue(core._parse_category({"id": 1, "can_upload": True}).can_upload)
+
+    def test_malformed_multiple_does_not_grant_extra_choices(self):
+        for value in ("false", 0, None, False):
+            self.assertFalse(core._parse_group({"id": 1, "multiple": value}).multiple)
+
+    def test_account_and_site_history_isolation(self):
+        p = Path("state.json")
+        a = core.scoped_state_path(p, "https://veldra.cc", "alice")
+        self.assertEqual(a, core.scoped_state_path(p, "https://veldra.cc/", "alice"))
+        self.assertNotEqual(a, core.scoped_state_path(p, "https://veldra.cc", "bob"))
+        self.assertNotEqual(a, core.scoped_state_path(p, "https://other.example", "alice"))

@@ -71,14 +71,14 @@ class ResolveWithAutoTests(unittest.TestCase):
 
     def test_auto_fills_required_group(self) -> None:
         detection = attrs.match_groups(GROUPS, [("nom", attrs.features_from_text("Film.1080p.WEB-DL"))])
-        ids, labels = core.resolve_attributes(core.Config(), None, "Film", 1, self.catalog(), detection)
+        ids, labels = core.resolve_attributes(core.Config(), None, "Film", 1, self.catalog(), auto=detection)
         self.assertIn(12, ids)
         self.assertIn("Qualite : 1080p (auto, nom)", labels)
 
     def test_manual_choice_wins_over_auto(self) -> None:
         detection = attrs.match_groups(GROUPS, [("nom", ["1080p"])])
         ids, _ = core.resolve_attributes(
-            core.Config(), {"attributes": "qualite:720p"}, "Film", 1, self.catalog(), detection
+            core.Config(), {"attributes": "qualite:720p"}, "Film", 1, self.catalog(), auto=detection
         )
         self.assertIn(13, ids)
         self.assertNotIn(12, ids)

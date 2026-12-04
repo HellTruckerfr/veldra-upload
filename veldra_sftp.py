@@ -1,0 +1,460 @@
+"""Accès SFTP vérifié et création de métadonnées torrent."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import posixpath
+import re
+import socket
+import stat
+from urllib.parse import urlsplit
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+import veldra_seed as seed
+
+MAX_ENTRIES = 20_000
+MAX_STAGE_BYTES = 256 * 1024 * 1024
+MAX_DEPTH = 32
+
+
+class SftpError(ValueError):
+    pass
+
+
+class FingerprintRequired(SftpError):
+    def __init__(self, fingerprint: str) -> None:
+        self.fingerprint = fingerprint
+        super().__init__("Vérifiez cette empreinte auprès de votre hébergeur avant de vous connecter.")
+
+
+def connect(host: str, port: int, username: str, password: str, fingerprint: str) -> "SftpSession":
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host) or
+            not isinstance(port, int) or not 1 <= port <= 65535 or not username or not password):
+        raise SftpError("Renseignez le serveur, le port, l’identifiant et le mot de passe SFTP.")
+    if fingerprint and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
+        raise SftpError("Empreinte attendue au format SHA256: suivi de 43 caractères.")
+    try:
+        import paramiko
+    except ImportError as exc:
+        raise SftpError("Installez la dépendance SFTP : python -m pip install -r requirements-sftp.txt") from exc
+
+    sock = None
+    transport = None
+    succeeded = False
+    phase = "réseau"
+    try:
+        sock = socket.create_connection((host, port), timeout=15)
+        phase = "négociation SSH"
+        transport = paramiko.Transport(sock)
+        transport.banner_timeout = 15
+        transport.auth_timeout = 15
+        transport.channel_timeout = 20
+        transport.start_client(timeout=15)
+        observed = "SHA256:" + base64.b64encode(
+            hashlib.sha256(transport.get_remote_server_key().asbytes()).digest()
+        ).decode("ascii").rstrip("=")
+        if not fingerprint:
+            raise FingerprintRequired(observed)
+        if not hmac.compare_digest(observed, fingerprint):
+            raise SftpError("L’empreinte du serveur ne correspond pas. Connexion refusée avant authentification.")
+        phase = "authentification"
+        try:
+            transport.auth_password(username, password, fallback=False)
+        except paramiko.BadAuthenticationType as exc:
+            if "keyboard-interactive" not in exc.allowed_types:
+                raise SftpError("Le serveur ne propose pas la connexion par mot de passe.") from exc
+            answered = False
+            def password_prompt(_title, _instructions, prompts):
+                nonlocal answered
+                if not prompts:
+                    return []
+                if answered or len(prompts) != 1 or prompts[0][1]:
+                    raise SftpError("Authentification interactive supplémentaire non prise en charge.")
+                answered = True
+                return [password]
+            transport.auth_interactive(username, password_prompt)
+        if not transport.is_authenticated():
+            raise SftpError("Authentification supplémentaire requise par le serveur.")
+        phase = "ouverture SFTP"
+        client = paramiko.SFTPClient.from_transport(transport)
+        client.get_channel().settimeout(20)
+        phase = "lecture du dossier distant"
+        session = SftpSession(transport, client)
+        succeeded = True
+        return session
+    except SftpError:
+        raise
+    except (OSError, EOFError, paramiko.SSHException) as exc:
+        if isinstance(exc, (TimeoutError, socket.timeout)) or "timeout" in str(exc).lower():
+            message = f"Délai dépassé : {phase}."
+        elif phase == "authentification" and isinstance(exc, paramiko.AuthenticationException):
+            message = "Le serveur SSH a refusé l’authentification FTP/SSH."
+        elif phase == "réseau":
+            message = "Serveur inaccessible : vérifiez l’adresse et le port SSH."
+        elif phase == "ouverture SFTP":
+            message = "Authentification réussie, mais le serveur refuse le service SFTP."
+        elif phase == "lecture du dossier distant":
+            message = "SFTP connecté, mais le dossier de départ est inaccessible."
+        else:
+            message = f"Connexion interrompue : {phase}."
+        raise SftpError(message) from exc
+    finally:
+        if not succeeded:
+            if transport is not None:
+                transport.close()
+            elif sock is not None:
+                sock.close()
+
+
+def valid_segment(name: str, *, portable: bool = False) -> bool:
+    if not name or name in (".", "..") or any(ord(char) < 32 or char in "/\\" for char in name):
+        return False
+    if portable and (any(char in '<>:"|?*' for char in name) or name.endswith((" ", ".")) or
+                     PureWindowsPath(name).is_reserved()):
+        return False
+    return True
+
+
+def _bencode(value: Any) -> bytes:
+    if isinstance(value, int):
+        return f"i{value}e".encode()
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    if isinstance(value, bytes):
+        return str(len(value)).encode() + b":" + value
+    if isinstance(value, list):
+        return b"l" + b"".join(map(_bencode, value)) + b"e"
+    return b"d" + b"".join(_bencode(key) + _bencode(value[key]) for key in sorted(value)) + b"e"
+
+
+def _read_sftp_batches(handle, size: int, offset: int = 0):
+    """Read bounded batches of pipelined SFTP requests, in file order."""
+    block_size = 32 * 1024
+    requests = 64
+    batch_size = block_size * requests
+    stop = offset + size
+    for start in range(offset, stop, batch_size):
+        end = min(start + batch_size, stop)
+        blocks = [(offset, min(block_size, end - offset))
+                  for offset in range(start, end, block_size)]
+        received = 0
+        for data in handle.readv(blocks, max_concurrent_prefetch_requests=requests):
+            if received >= len(blocks) or len(data) != blocks[received][1]:
+                raise SftpError("Un fichier a été raccourci pendant la lecture.")
+            received += 1
+            yield data
+        if received != len(blocks):
+            raise SftpError("Un fichier a été raccourci pendant la lecture.")
+
+
+class SftpSession:
+    def __init__(self, transport: Any, client: Any) -> None:
+        self.transport = transport
+        self.client = client
+        self.home = client.normalize(".")
+
+    def close(self) -> None:
+        try:
+            self.client.close()
+        finally:
+            self.transport.close()
+
+    def directory(self, path: str) -> str:
+        if not path.startswith("/") or any(ord(char) < 32 for char in path):
+            raise SftpError("Choisissez un chemin distant absolu.")
+        canonical = self.client.normalize(path)
+        if not stat.S_ISDIR(self.client.lstat(canonical).st_mode):
+            raise SftpError("Le dossier distant est introuvable.")
+        return canonical
+
+    def entries(self, folder: str) -> list[Any]:
+        entries = []
+        for entry in self.client.listdir_iter(folder, read_aheads=4):
+            if len(entries) >= MAX_ENTRIES:
+                raise SftpError("Le dossier distant contient trop d’entrées.")
+            entries.append(entry)
+        return sorted(entries, key=lambda entry: entry.filename.casefold())
+
+    def folders(self, folder: str) -> tuple[str, list[str]]:
+        canonical = self.directory(folder)
+        names = [entry.filename for entry in self.entries(canonical)
+                 if valid_segment(entry.filename) and stat.S_ISDIR(entry.st_mode)]
+        return canonical, names
+
+    def checked_path(self, root: str, segments: tuple[str, ...], *, directory: bool = False,
+                     expected_size: int | None = None) -> str:
+        path = root
+        for index, part in enumerate(segments):
+            if not valid_segment(part):
+                raise SftpError("Un chemin du torrent est invalide.")
+            path = posixpath.join(path, part)
+            info = self.client.lstat(path)
+            expected_dir = directory or index < len(segments) - 1
+            if not (stat.S_ISDIR(info.st_mode) if expected_dir else stat.S_ISREG(info.st_mode)):
+                raise SftpError("Un chemin du torrent n’est pas un fichier ou dossier ordinaire.")
+            if not expected_dir and expected_size is not None and info.st_size != expected_size:
+                raise seed.SeedError("données incomplètes sur la seedbox : " + posixpath.basename(path))
+        return path
+
+    def create_torrent(self, source: str, destination: str, announce: str, *, pack: bool, progress=None) -> str:
+        url = urlsplit(announce)
+        if url.scheme not in {"http", "https", "udp"} or not url.hostname or url.fragment:
+            raise SftpError("Saisissez une URL d’annonce HTTP, HTTPS ou UDP sans fragment.")
+        parent = self.directory(posixpath.dirname(source))
+        name = posixpath.basename(source)
+        if not valid_segment(name, portable=True):
+            raise SftpError("Le nom sélectionné ne peut pas être utilisé dans un torrent.")
+        root = self.checked_path(parent, (name,), directory=pack)
+        folder = self.directory(destination)
+        files = []
+        visited = 0
+
+        def collect(parts):
+            nonlocal visited
+            if len(parts) > MAX_DEPTH:
+                raise SftpError("Le dossier est trop profond.")
+            current = self.checked_path(root, parts, directory=True)
+            for entry in self.entries(current):
+                visited += 1
+                if visited > MAX_ENTRIES:
+                    raise SftpError("Le lot contient trop d’entrées.")
+                part = entry.filename
+                if part == ".veldra-torrents" or part.lower().endswith((".torrent", ".nfo")):
+                    continue
+                if not valid_segment(part, portable=True):
+                    raise SftpError("Nom de fichier incompatible avec le torrent.")
+                path = parts + (part,)
+                if stat.S_ISDIR(entry.st_mode):
+                    collect(path)
+                elif stat.S_ISREG(entry.st_mode):
+                    files.append((path, entry.st_size))
+
+        if pack:
+            collect(())
+        else:
+            if name.lower().endswith((".torrent", ".nfo")):
+                raise SftpError("Choisissez le média, pas son torrent ni son NFO.")
+            files.append(((), self.client.lstat(root).st_size))
+        total = sum(size for _, size in files)
+        if not total:
+            raise SftpError("Aucune donnée à inclure dans le torrent.")
+        length = 262144
+        while (total + length - 1) // length > 2048 and length < 16777216:
+            length *= 2
+        if (total + length - 1) // length * 20 > 2 * 1024 * 1024:
+            raise SftpError("Ce lot dépasse la taille maximale des métadonnées.")
+        pieces = bytearray()
+        digest = hashlib.sha1()
+        space = length
+        done = 0
+        for parts, size in files:
+            path = self.checked_path(root, parts) if pack else root
+            before = self.client.lstat(path)
+            if before.st_size != size:
+                raise SftpError("Les données ont changé pendant la préparation.")
+            with self.client.open(path, "rb") as handle:
+                for data in _read_sftp_batches(handle, size):
+                    block = memoryview(data)
+                    while block:
+                        count = min(len(block), space)
+                        digest.update(block[:count])
+                        block = block[count:]
+                        space -= count
+                        done += count
+                        if not space:
+                            pieces.extend(digest.digest())
+                            digest = hashlib.sha1()
+                            space = length
+                            if progress:
+                                progress(done, total)
+            after = self.client.lstat(path)
+            if after.st_size != size or after.st_mtime != before.st_mtime:
+                raise SftpError("Les données ont changé pendant la lecture.")
+        if space != length:
+            pieces.extend(digest.digest())
+        info = {"name": name, "piece length": length, "pieces": bytes(pieces), "private": 1}
+        if pack:
+            info["files"] = [{"length": size, "path": list(parts)} for parts, size in files]
+        else:
+            info["length"] = total
+        data = _bencode({"announce": announce, "info": info})
+        return self.save_created_torrent(folder, name, data)
+
+    def save_created_torrent(self, destination: str, name: str, data: bytes) -> str:
+        if not valid_segment(name, portable=True):
+            raise SftpError("Le nom sélectionné ne peut pas être utilisé dans un torrent.")
+        if len(data) > 2 * 1024 * 1024:
+            raise SftpError("Le torrent dépasse 2 Mio.")
+        folder = self.directory(destination)
+        for index in range(1000):
+            suffix = f" ({index})" if index else ""
+            target = posixpath.join(folder, name + suffix + ".torrent")
+            try:
+                handle = self.client.open(target, "wx")
+            except OSError:
+                try:
+                    self.client.lstat(target)
+                except FileNotFoundError:
+                    raise SftpError("Impossible d’écrire le torrent dans le dossier choisi.") from None
+                continue
+            try:
+                with handle:
+                    handle.write(data)
+            except OSError:
+                self.client.remove(target)
+                raise
+            return target
+        raise SftpError("Trop de fichiers portent déjà ce nom.")
+
+    def read_bounded(self, root: str, segments: tuple[str, ...], maximum: int) -> bytes:
+        path = self.checked_path(root, segments)
+        if self.client.lstat(path).st_size > maximum:
+            raise SftpError("Un fichier joint dépasse la taille autorisée.")
+        with self.client.open(path, "rb") as handle:
+            data = handle.read(maximum + 1)
+        if len(data) > maximum:
+            raise SftpError("Un fichier joint dépasse la taille autorisée.")
+        return data
+
+    def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int = 0, *, cancel=None) -> list[Path]:
+        """Copie uniquement les métadonnées .torrent et leurs annexes associées."""
+        root = self.directory(folder)
+        staged: list[Path] = []
+        visited = 0
+        total = 0
+
+        def copy(parts: tuple[str, ...], maximum: int) -> Path:
+            nonlocal total
+            seed.check_cancel(cancel)
+            if not all(valid_segment(part, portable=True) for part in parts):
+                raise SftpError("Un nom distant est incompatible avec les chemins Windows.")
+            if maximum > MAX_STAGE_BYTES - total:
+                maximum = MAX_STAGE_BYTES - total
+            contents = self.read_bounded(root, parts, maximum)
+            target = destination.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as handle:
+                handle.write(contents)
+            total += len(contents)
+            return target
+
+        def walk(parts: tuple[str, ...]) -> None:
+            nonlocal visited
+            seed.check_cancel(cancel)
+            if len(parts) > MAX_DEPTH:
+                raise SftpError("L’arborescence distante est trop profonde.")
+            path = self.checked_path(root, parts, directory=True)
+            entries = self.entries(path)
+            visited += len(entries)
+            if visited > MAX_ENTRIES:
+                raise SftpError("Le lot distant contient trop de fichiers.")
+            regular = [entry for entry in entries if valid_segment(entry.filename) and stat.S_ISREG(entry.st_mode)]
+            copied = set()
+            for entry in regular:
+                if limit and len(staged) >= limit:
+                    return
+                if not entry.filename.lower().endswith(".torrent"):
+                    continue
+                target = copy(parts + (entry.filename,), 2 * 1024 * 1024)
+                staged.append(target)
+                stem = entry.filename[:-8]
+                image_pattern = re.compile(re.escape(stem) + r"(?:[-_. ]\(?\d{1,3}\)?)?\.(?:jpg|jpeg|png|gif|webp)", re.I)
+                for annex in regular:
+                    name = annex.filename
+                    if name in copied:
+                        continue
+                    if name == stem + ".nfo":
+                        maximum = 1024 * 1024
+                    elif name == stem + ".txt":
+                        maximum = 256 * 1024
+                    elif image_pattern.fullmatch(name):
+                        maximum = 16 * 1024 * 1024
+                    else:
+                        continue
+                    if annex.st_size <= maximum:
+                        copy(parts + (name,), maximum)
+                        copied.add(name)
+            if recursive:
+                for entry in entries:
+                    if limit and len(staged) >= limit:
+                        return
+                    if valid_segment(entry.filename) and stat.S_ISDIR(entry.st_mode):
+                        walk(parts + (entry.filename,))
+
+        walk(())
+        return staged
+
+    def list_media(self, folder: str, extensions: set[str], limit: int, *, cancel=None) -> list[tuple[str, int]]:
+        root = self.directory(folder)
+        pending = [(root, "")]
+        media = []
+        inspected = 0
+        while pending and len(media) < limit and inspected < MAX_ENTRIES:
+            seed.check_cancel(cancel)
+            path, relative = pending.pop()
+            for entry in self.entries(path):
+                inspected += 1
+                if inspected > MAX_ENTRIES:
+                    break
+                name = entry.filename
+                if not valid_segment(name) or name.startswith("."):
+                    continue
+                member = posixpath.join(relative, name)
+                if stat.S_ISDIR(entry.st_mode) and member.count("/") < MAX_DEPTH:
+                    pending.append((posixpath.join(path, name), member))
+                elif stat.S_ISREG(entry.st_mode) and Path(name).suffix.lower() in extensions:
+                    media.append((member, entry.st_size))
+                    if len(media) >= limit:
+                        break
+        return sorted(media, key=lambda item: item[0].casefold())
+
+    def data_root(self, meta: Any, folder: str) -> tuple[str, tuple[str, ...]]:
+        root = self.directory(folder)
+        if not valid_segment(meta.root_name):
+            raise SftpError("Le nom du contenu du torrent est invalide.")
+        prefix = (meta.root_name,)
+        if meta.multi_file and posixpath.basename(root) == meta.root_name:
+            try:
+                self.client.lstat(posixpath.join(root, meta.root_name))
+            except FileNotFoundError:
+                prefix = ()
+        return root, prefix
+
+    def verify_data(self, meta: Any, folder: str, mode: str, *, cancel=None) -> str:
+        if mode == "off":
+            return ""
+        try:
+            root, prefix = self.data_root(meta, folder)
+            files = []
+            for index, (segments, length) in enumerate(meta.files):
+                seed.check_cancel(cancel)
+                if index in getattr(meta, "padding_indexes", ()):
+                    files.append((None, length))
+                    continue
+                parts = prefix + segments if meta.multi_file else prefix
+                path = self.checked_path(root, parts, expected_size=length)
+                files.append((path, length))
+            if mode == "fichiers":
+                return "données SFTP présentes (tailles conformes)"
+            def read_range(handle, offset, length):
+                if length <= 32 * 1024:
+                    handle.seek(offset)
+                    return handle.read(length)
+                return b"".join(_read_sftp_batches(handle, length, offset))
+
+            return seed.verify_pieces(
+                meta, files, mode, opener=lambda path: self.client.open(path, "rb"), read_range=read_range, cancel=cancel
+            ) + " via SFTP"
+        except seed.SeedError:
+            raise
+        except (OSError, SftpError, EOFError) as exc:
+            expected = posixpath.join(folder, meta.root_name)
+            if meta.multi_file and posixpath.basename(folder.rstrip("/")) == meta.root_name:
+                expected = folder
+            raise seed.SeedError(
+                f"Données SFTP introuvables ou lecture impossible. Dans « Données à seeder », "
+                f"choisissez le dossier contenant {meta.root_name} "
+                f"(chemin recherché : {expected}). Détail : {exc}"
+            ) from exc

@@ -215,3 +215,112 @@ class QBittorrentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class HybridPaddingTests(SeedFixture):
+    def test_hybrid_missing_padding_local_and_sftp(self):
+        import veldra_sftp as sftp
+        from test_sftp import FakeClient
+        from unittest.mock import Mock
+        folder = self.data / "Hybrid"
+        folder.mkdir()
+        first = b"a" * 100
+        second = b"b" * 123
+        (folder / "E01.mkv").write_bytes(first)
+        (folder / "123").write_bytes(second)
+        pad = PIECE - len(first)
+        file_tree = {b"E01.mkv": {b"": {b"length": len(first)}}, b"123": {b"": {b"length": len(second)}}}
+        entries = [
+            {b"length": len(first), b"path": [b"E01.mkv"]},
+            {b"length": pad, b"path": [b".pad", str(pad).encode()]},
+            {b"length": len(second), b"path": [b"123"]},
+        ]
+        info = {b"name": b"Hybrid", b"meta version": 2, b"file tree": file_tree,
+                b"piece length": PIECE, b"pieces": pieces_for(first + bytes(pad) + second),
+                b"files": entries}
+        path = self.torrents / "hybrid.torrent"
+        for explicit in (False, True):
+            if explicit:
+                entries[1][b"attr"] = b"p"
+            path.write_bytes(benc({b"info": info}))
+            meta = core.read_torrent(path)
+            self.assertEqual(meta.padding_indexes, frozenset({1}))
+            self.assertEqual(meta.file_count, 2)
+            session = sftp.SftpSession(Mock(), FakeClient(self.data))
+            for mode in ("fichiers", "rapide", "complet"):
+                self.assertTrue(seed.verify_local_data(meta, self.data, mode))
+                self.assertTrue(session.verify_data(meta, "/", mode))
+        (folder / "123").unlink()
+        with self.assertRaises(seed.SeedError):
+            seed.verify_local_data(meta, self.data, "fichiers")
+        with self.assertRaises(seed.SeedError):
+            session.verify_data(meta, "/", "fichiers")
+
+class SecurityRegressionTests(SeedFixture):
+    def test_excessive_piece_rejected(self):
+        path = self.torrents / "large.torrent"
+        path.write_bytes(benc({b"info": {b"name": b"x", b"length": 100, b"piece length": 2**40, b"pieces": b"x"*20}}))
+        with self.assertRaises(core.BencodeError):
+            core.read_torrent(path)
+
+    def test_qbt_urls_with_credentials_rejected(self):
+        for url in ("https://user:pass@example.test", "https://example.test/?secret=1", "https://example.test/#secret"):
+            with self.assertRaises(seed.SeedError):
+                seed.validate_client_url(url)
+
+    def test_qbt_redirect_is_not_followed(self):
+        self.assertIsNone(seed._NoRedirect().redirect_request(None, None, 307, "", {}, "https://other.test"))
+
+    def test_declared_symlink_rejected(self):
+        path = self.torrents / "link.torrent"
+        path.write_bytes(benc({b"info": {b"name": b"x", b"files": [{b"path": [b"link"], b"length": 1, b"attr": b"l"}], b"piece length": PIECE, b"pieces": b"x"*20}}))
+        with self.assertRaises(core.BencodeError):
+            core.read_torrent(path)
+
+class ScanCancellationTests(SeedFixture):
+    def test_local_seed_cancelled_between_pieces(self):
+        meta = core.read_torrent(self.single(b"x" * (PIECE * 10)))
+        checks = 0
+        def cancel():
+            nonlocal checks
+            checks += 1
+            return checks > 5
+        with self.assertRaises(seed.ScanCancelled):
+            seed.verify_local_data(meta, self.data, "complet", cancel=cancel)
+
+    def test_remote_seed_and_walk_cancelled(self):
+        import veldra_sftp as sftp
+        from test_sftp import FakeClient
+        from unittest.mock import Mock
+        meta = core.read_torrent(self.single(b"x" * PIECE))
+        session = sftp.SftpSession(Mock(), FakeClient(self.data))
+        with self.assertRaises(seed.ScanCancelled):
+            session.verify_data(meta, "/", "complet", cancel=lambda: True)
+        with self.assertRaises(seed.ScanCancelled):
+            session.stage_torrents("/", self.torrents, True, cancel=lambda: True)
+        with self.assertRaises(seed.ScanCancelled):
+            session.list_media("/", {".mkv"}, 500, cancel=lambda: True)
+
+    def test_cancelled_scan_worker_does_not_report_success(self):
+        import queue
+        from veldra_upload_gui import UploadPreviewApp
+        app = UploadPreviewApp.__new__(UploadPreviewApp)
+        app.scan_cancel = threading.Event()
+        app.scan_cancel.set()
+        app.queue = queue.Queue()
+        app._scan_worker(self.torrents, True, 0, None, "all", {}, seed.SeedSettings())
+        self.assertEqual(app.queue.get_nowait(), ("cancelled", None))
+
+    def test_stop_button_requests_cancel_and_invalidates_seed(self):
+        from unittest.mock import Mock
+        from veldra_upload_gui import UploadPreviewApp
+        app = UploadPreviewApp.__new__(UploadPreviewApp)
+        app.scanning = True
+        app.scan_cancel = threading.Event()
+        app.seed_scan_signature = ("previous",)
+        app.status_var = Mock()
+        app.log_line = Mock()
+        app._refresh_buttons = Mock()
+        app.sftp_scan = False
+        app.stop_publish()
+        self.assertTrue(app.scan_cancel.is_set())
+        self.assertIsNone(app.seed_scan_signature)

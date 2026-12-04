@@ -14,8 +14,7 @@ Deux modes, au choix de l'utilisateur :
   alors interrogé un par un côté site, ce qui rend l'envoi plus long.
 
 La clé personnelle n'est jamais affichée ni journalisée. Elle peut venir de
-VELDRA_TMDB_KEY, de la fenêtre, ou d'un fichier local `tmdb.key` (droits
-restreints) si l'utilisateur demande à la mémoriser.
+VELDRA_TMDB_KEY, de la fenêtre, ou du profil chiffré du compte Windows si l'utilisateur demande à la mémoriser.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
+import veldra_profiles as profiles
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -54,7 +53,7 @@ _QUALITY_TOKENS = re.compile(
     r"extended|unrated|directors|cut|imax|complete|integrale|intégrale)\b",
     re.IGNORECASE,
 )
-_TV_MARKER = re.compile(r"\b(?:S(\d{1,2})(?:E(\d{1,3}))?|saison\s*(\d{1,2})|season\s*(\d{1,2}))\b", re.IGNORECASE)
+_TV_MARKER = re.compile(r"\b(?:S(\d{1,2})(?:E(\d{1,3}))?|saison\s*(\d{1,2})|season\s*(\d{1,2})|(\d{1,2})x(\d{1,3}))\b", re.IGNORECASE)
 _YEAR = re.compile(r"\b(19[2-9]\d|20[0-4]\d)\b")
 _EXTENSIONS = re.compile(r"\.(mkv|mp4|avi|m4v|ts|iso|torrent)$", re.IGNORECASE)
 
@@ -87,8 +86,8 @@ def parse_release_name(name: str) -> ParsedName:
     if tv:
         kind = "tv"
         cut = min(cut, tv.start())
-        season = int(next(g for g in (tv.group(1), tv.group(3), tv.group(4)) if g) or 0) or None
-        episode = int(tv.group(2)) if tv.group(2) else None
+        season = int(next(g for g in (tv.group(1), tv.group(3), tv.group(4), tv.group(5)) if g) or 0) or None
+        episode = int(tv.group(2) or tv.group(6)) if (tv.group(2) or tv.group(6)) else None
 
     year = None
     for match in _YEAR.finditer(text):
@@ -124,31 +123,37 @@ def load_key(base_dir: Path) -> str:
     env = os.environ.get("VELDRA_TMDB_KEY", "").strip()
     if env:
         return env
+    saved = profiles.load("tmdb").get("key", "")
+    if isinstance(saved, str) and saved:
+        return saved
+    # Migration sur Windows uniquement, sans écriture en clair.
     try:
-        return key_file(base_dir).read_text(encoding="utf-8").strip()
-    except OSError:
+        legacy = key_file(base_dir)
+        if legacy.is_symlink() or not legacy.is_file() or legacy.stat().st_size > 4096:
+            return ""
+        key = legacy.read_text(encoding="utf-8").strip()
+        if key:
+            save_key(base_dir, key)
+        return key
+    except (OSError, ValueError):
         return ""
 
 
+def has_saved_key(base_dir: Path) -> bool:
+    return bool(profiles.load("tmdb").get("key"))
+
+
 def save_key(base_dir: Path, key: str) -> Path:
-    """Mémorise la clé dans `tmdb.key`, lisible par le seul utilisateur."""
-    path = key_file(base_dir)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(key.strip() + "\n")
-    try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
-    return path
+    """Mémorise via DPAPI ; refuse l'écriture en clair si indisponible."""
+    profiles.save("tmdb", {"key": key.strip()})
+    key_file(base_dir).unlink(missing_ok=True)
+    return profiles.profile_path("tmdb")
 
 
 def forget_key(base_dir: Path) -> None:
-    try:
-        key_file(base_dir).unlink()
-    except OSError:
-        pass
+    if profiles.profile_path("tmdb") is not None:
+        profiles.save("tmdb", {})
+    key_file(base_dir).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +175,7 @@ class TmdbMatch:
     imdb_id: str = ""
     tvdb_id: Optional[int] = None
     poster_url: str = ""
+    season_counts: dict[int, int] = field(default_factory=dict)
 
     def description(self, release_name: str, size: str, files: int) -> str:
         head = f"{self.title} ({self.year})" if self.year else self.title
@@ -269,6 +275,14 @@ class TmdbClient:
             imdb_id=str(data.get("imdb_id") or external.get("imdb_id") or ""),
             tvdb_id=int(tvdb) if isinstance(tvdb, int) else None,
             poster_url=f"{IMAGE_BASE}{poster}" if poster.startswith("/") else "",
+            season_counts={
+                season["season_number"]: season["episode_count"]
+                for season in data.get("seasons") or []
+                if isinstance(season, dict)
+                and type(season.get("season_number")) is int
+                and type(season.get("episode_count")) is int
+                and 0 < season["season_number"] <= 999 and 0 < season["episode_count"] <= 2000
+            } if kind == "tv" else {},
         )
 
 

@@ -31,6 +31,7 @@ import csv
 import json
 import os
 import queue
+import tempfile
 import re
 import sys
 import threading
@@ -47,6 +48,8 @@ import veldra_prefs as prefs_store  # noqa: E402
 import veldra_create as creator  # noqa: E402
 import veldra_system as system  # noqa: E402
 import veldra_applogin as applogin  # noqa: E402
+import veldra_outils as outils  # noqa: E402
+import veldra_sftp as sftp  # noqa: E402
 
 from PySide6.QtCore import (  # noqa: E402
     QFile, QIODevice, QObject, QPoint, QRect, QTimer, QUrl, Qt, Signal, Slot,
@@ -66,6 +69,9 @@ MIN_WIDTH, MIN_HEIGHT = 1100, 700
 # qu'aucun torrent n'arrive sur le site sans fiche. « Pas de fiche » reste
 # possible dans les réglages de l'analyse.
 DEFAULT_TMDB_MODE = "site"
+
+PACK_KINDS = {"": "Automatique", "Épisode": "Épisode", "Saison complète": "Saison complète",
+              "Série complète": "Série complète"}
 
 VISIBILITY_LABELS = {"all": "Tous", "private": "Privés uniquement", "public": "Publics uniquement"}
 SEED_MODES = {"rapide": "Rapide (échantillon)", "complet": "Complète (toutes les pièces)",
@@ -196,6 +202,12 @@ class Backend(QObject):
         # et ouverture automatique de cette session à partir du jeton.
         self.site_session = ""
         self.site_open_tried = False
+        # Outils avancés : seedbox, analyse annulable, client BitTorrent, NFO.
+        self.seedbox = outils.Seedbox()
+        self.scan_cancel = threading.Event()
+        self.stage: Optional[tempfile.TemporaryDirectory] = None
+        self.tool_busy = ""
+        self.scan_remote: Optional[str] = None
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._pump)
@@ -275,6 +287,12 @@ class Backend(QObject):
             "places": [place.as_dict() for place in system.places()],
             "clients": [client.as_dict() for client in system.torrent_clients()],
             "categories": self._category_choices(),
+            "theme": p.get("theme") if p.get("theme") in ("dark", "light") else "dark",
+            "pack_kind": p.get("pack_kind") if p.get("pack_kind") in PACK_KINDS else "",
+            "pack_kinds": PACK_KINDS,
+            "seedbox": self._seedbox_state(),
+            "client": self._client_state(),
+            "has_node": bool(outils.node_executable(base_dir())),
         }
         if not self.win.self_test:
             p["launched_before"] = True
@@ -293,6 +311,7 @@ class Backend(QObject):
         allowed = {
             "fullscreen_on_start", "show_hidden", "folder", "data_dir", "csv", "seed_mode", "tmdb_mode",
             "visibility", "recursive", "limit", "explorer_path", "split", "auto_connect", "check_updates",
+            "theme", "pack_kind",
         }
         if key not in allowed:
             return
@@ -591,6 +610,8 @@ class Backend(QObject):
 
     @Slot(str, result=str)
     def listDir(self, path: str) -> str:  # noqa: N802
+        if outils.is_remote(path):
+            return json.dumps(self.seedbox.list_directory(path, bool(self.prefs.get("show_hidden"))), ensure_ascii=False)
         return json.dumps(system.list_directory(path or str(Path.home()), bool(self.prefs.get("show_hidden"))),
                           ensure_ascii=False)
 
@@ -617,6 +638,243 @@ class Backend(QObject):
         if url.startswith("https://"):
             QDesktopServices.openUrl(QUrl(url))
 
+    # ------------------------------------------------------------ outils avancés
+
+    def _seedbox_state(self) -> dict:
+        saved = self.prefs.get("seedbox") if isinstance(self.prefs.get("seedbox"), dict) else {}
+        return {
+            "connected": self.seedbox.connected,
+            "label": self.seedbox.label(),
+            "home": (outils.PREFIX + self.seedbox.session.home) if self.seedbox.connected and self.seedbox.session else "",
+            "host": saved.get("host", ""), "port": int(saved.get("port") or 22), "user": saved.get("user", ""),
+            "fingerprint": saved.get("fingerprint", ""), "remember": bool(saved.get("remember")),
+            "has_password": bool(saved.get("remember")) and bool(prefs_store.load_secret("seedbox_password")),
+        }
+
+    def _client_state(self) -> dict:
+        saved = self.prefs.get("client") if isinstance(self.prefs.get("client"), dict) else {}
+        return {
+            "type": saved.get("type", ""), "address": saved.get("address", ""), "username": saved.get("username", ""),
+            "folder": saved.get("folder", ""), "remember": bool(saved.get("remember")),
+            "has_password": bool(saved.get("remember")) and bool(prefs_store.load_secret("client_password")),
+            "types": outils.CLIENT_TYPES,
+        }
+
+    def _busy(self) -> bool:
+        if self.scanning or self.publishing or self.creating or self.tool_busy:
+            self.toast("Une opération est déjà en cours : attendez sa fin.", "warn")
+            return True
+        return False
+
+    @Slot(str)
+    def seedboxConnect(self, options_json: str) -> None:  # noqa: N802
+        try:
+            o = json.loads(options_json)
+            port = int(o.get("port") or 22)
+        except (ValueError, TypeError):
+            self.emit("seedbox", state="error", message="Port invalide.")
+            return
+        saved = self._seedbox_state()
+        password = str(o.get("password") or "")
+        if not password and saved["has_password"] and o.get("host") == saved["host"] and o.get("user") == saved["user"]:
+            password = prefs_store.load_secret("seedbox_password")
+        values = {"host": str(o.get("host") or "").strip(), "port": port, "user": str(o.get("user") or "").strip(),
+                  "fingerprint": str(o.get("fingerprint") or "").strip(), "remember": bool(o.get("remember"))}
+        self.emit("seedbox", state="connecting")
+        threading.Thread(target=self._seedbox_worker, args=(values, password), daemon=True).start()
+
+    def _seedbox_worker(self, values: dict, password: str) -> None:
+        try:
+            self.seedbox.connect(values["host"], values["port"], values["user"], password, values["fingerprint"])
+        except sftp.FingerprintRequired as exc:
+            self.queue.put(("seedbox_fingerprint", (values, exc.fingerprint)))
+            return
+        except (sftp.SftpError, OSError, ValueError) as exc:
+            self.queue.put(("seedbox_failed", str(exc)))
+            return
+        self.queue.put(("seedbox_connected", (values, password)))
+
+    @Slot()
+    def seedboxDisconnect(self) -> None:  # noqa: N802
+        if self.scanning or self.tool_busy:
+            self.toast("Attendez la fin de l'opération en cours.", "warn")
+            return
+        self.seedbox.close()
+        self.log("Seedbox déconnectée.")
+        self.emit("seedbox", state="disconnected", seedbox=self._seedbox_state())
+
+    @Slot()
+    def seedboxForget(self) -> None:  # noqa: N802
+        self.prefs.pop("seedbox", None)
+        prefs_store.delete_secret("seedbox_password")
+        self.save_prefs()
+        self.emit("seedbox", state="forgotten", seedbox=self._seedbox_state())
+
+    @Slot(str, str, result=str)
+    def pickSave(self, title: str, suggested: str) -> str:  # noqa: N802
+        chosen, _ = QFileDialog.getSaveFileName(self.win, title, suggested or str(Path.home()), "NFO (*.nfo);;Tous les fichiers (*)")
+        return chosen or ""
+
+    @Slot(str)
+    def clientSend(self, options_json: str) -> None:  # noqa: N802
+        if self._busy():
+            return
+        try:
+            o = json.loads(options_json)
+        except ValueError:
+            return
+        ids = [int(i) for i in o.get("ids") or [] if int(i) in self.items]
+        items = [(i, self.items[i]) for i in ids if self.items[i].meta is not None and not self.items[i].invalid_format]
+        if not items:
+            self.emit("alert", title="Rien à envoyer", message="Aucun torrent lisible dans la sélection.")
+            return
+        password = str(o.get("password") or "")
+        saved = self._client_state()
+        if not password and saved["has_password"] and o.get("address") == saved["address"]:
+            password = prefs_store.load_secret("client_password")
+        profile = {"type": o.get("type"), "address": str(o.get("address") or "").strip(),
+                   "username": str(o.get("username") or "").strip(), "password": password}
+        folder = outils.client_folder(str(o.get("folder") or ""), profile)
+        try:
+            outils.check_client_profile(profile)
+        except ValueError as exc:
+            self.emit("alert", title="Client BitTorrent", message=str(exc))
+            return
+        if o.get("remember"):
+            self.prefs["client"] = {"type": profile["type"], "address": profile["address"],
+                                    "username": profile["username"], "folder": str(o.get("folder") or ""), "remember": True}
+            try:
+                if password:
+                    prefs_store.store_secret("client_password", password)
+            except OSError as exc:
+                self.log(f"Mot de passe du client non mémorisé : {exc.__class__.__name__}", "warn")
+        else:
+            self.prefs["client"] = {"type": profile["type"], "address": profile["address"],
+                                    "username": profile["username"], "folder": str(o.get("folder") or "")}
+            prefs_store.delete_secret("client_password")
+        self.save_prefs()
+        self.tool_busy = "client"
+        self._refresh()
+        name = outils.CLIENT_TYPES.get(str(profile["type"]), "client")
+        self.log(f"Envoi de {len(items)} torrent(s) à {name} ({folder})…")
+        self.emit("tool_started", tool="client", count=len(items))
+        threading.Thread(target=self._client_worker, args=(items, profile, folder, name), daemon=True).start()
+
+    def _client_worker(self, items: list, profile: dict, folder: str, name: str) -> None:
+        done = 0
+        reason = ""
+        for index, (item_id, item) in enumerate(items, start=1):
+            self.queue.put(("tool_progress", ("client", index, len(items), item.path.name)))
+            try:
+                status = outils.send_to_client(base_dir(), item, profile, folder)
+                done += 1
+                self.queue.put(("log", (f"  {item.path.name} : {status}", "ok")))
+            except (ValueError, OSError) as exc:
+                reason = str(exc)
+                self.queue.put(("log", (f"  {item.path.name} : {exc} — envoi arrêté, vérifiez le client.", "error")))
+                break
+        summary = f"{name} : {done}/{len(items)} torrent(s) ajouté(s)."
+        if reason:
+            summary += f" {reason}"
+        self.queue.put(("tool_done", ("client", summary, done == len(items))))
+
+    @Slot()
+    def clientForget(self) -> None:  # noqa: N802
+        self.prefs.pop("client", None)
+        prefs_store.delete_secret("client_password")
+        self.save_prefs()
+        self.emit("client_state", client=self._client_state())
+
+    @Slot(str)
+    def nfoCreate(self, options_json: str) -> None:  # noqa: N802
+        if self._busy():
+            return
+        try:
+            o = json.loads(options_json)
+        except ValueError:
+            return
+        source = str(o.get("source") or "").strip()
+        target = str(o.get("target") or "").strip()
+        if not source or not target or not Path(target).is_absolute():
+            self.emit("alert", title="NFO", message="Choisissez la vidéo et l'emplacement du NFO (chemin complet sur ce PC).")
+            return
+        if outils.is_remote(source) and not self.seedbox.connected:
+            self.emit("alert", title="Seedbox déconnectée", message="Reconnectez la seedbox pour analyser cette vidéo.")
+            return
+        if not outils.is_remote(source) and not Path(source).is_file():
+            self.emit("alert", title="Vidéo introuvable", message=source)
+            return
+        self.tool_busy = "nfo"
+        self._refresh()
+        self.emit("tool_started", tool="nfo", count=1)
+        self.log(f"Analyse technique de {source.rsplit('/', 1)[-1]} (FFmpeg)…")
+        threading.Thread(target=self._nfo_worker, args=(source, Path(target)), daemon=True).start()
+
+    def _nfo_worker(self, source: str, target: Path) -> None:
+        try:
+            report = outils.media_report(base_dir(), source, self.seedbox)
+            target.write_text(str(report["description"]), encoding="utf-8")
+            self.queue.put(("tool_done", ("nfo", f"NFO enregistré : {target}", True)))
+        except (ValueError, OSError) as exc:
+            self.queue.put(("tool_done", ("nfo", f"NFO non créé : {exc}", False)))
+
+    def _remote_create(self, options: dict, announce: str) -> None:
+        source = outils.remote_path(str(options.get("source") or "")) or ""
+        destination = outils.remote_path(str(options.get("output") or "")) or ""
+        method = str(options.get("method") or "seedbox")
+        if not self.seedbox.connected:
+            self.emit("alert", title="Seedbox déconnectée", message="Reconnectez la seedbox pour créer ce torrent.")
+            return
+        if not source or not destination:
+            self.emit("alert", title="Création sur la seedbox",
+                      message="Le contenu et le dossier des .torrent doivent être sur la seedbox.")
+            return
+        pack = self.seedbox.is_directory(source)
+        profile = {}
+        if method == "rutorrent":
+            saved = self._client_state()
+            if saved["type"] != "rutorrent" or not saved["has_password"]:
+                self.emit("alert", title="Créer avec ruTorrent",
+                          message="Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».")
+                return
+            if not pack:
+                self.emit("alert", title="Créer avec ruTorrent", message="ruTorrent crée un torrent pour un dossier complet.")
+                return
+            profile = {"type": "rutorrent", "address": saved["address"], "username": saved["username"],
+                       "password": prefs_store.load_secret("client_password")}
+        self.creating = True
+        self.tool_busy = "create"
+        self._refresh()
+        self.emit("create_started", count=1)
+        threading.Thread(target=self._remote_create_worker,
+                         args=(method, source, destination, announce, pack, profile), daemon=True).start()
+
+    def _remote_create_worker(self, method: str, source: str, destination: str, announce: str, pack: bool,
+                              profile: dict) -> None:
+        import posixpath
+        name = posixpath.basename(source)
+        made, errors = [], []
+        try:
+            if method == "rutorrent":
+                self.queue.put(("create_progress", (1, 1, name + " (calcul sur la seedbox par ruTorrent)", 0, 0)))
+                data = outils.create_with_rutorrent(
+                    {**profile, "address": profile["address"]}, outils.client_folder(outils.PREFIX + source, profile),
+                    announce, lambda: None)
+                target = self.seedbox.save_torrent(destination, name, data)
+            else:
+                last = [0.0]
+
+                def progress(done: int, total: int) -> None:
+                    now = time.monotonic()
+                    if now - last[0] > 0.2 or done == total:
+                        last[0] = now
+                        self.queue.put(("create_progress", (1, 1, name, done, total)))
+                target = self.seedbox.create_torrent(source, destination, announce, pack, progress)
+            made.append(posixpath.basename(target))
+        except (ValueError, OSError, EOFError) as exc:
+            errors.append(f"{name} : {exc}")
+        self.queue.put(("remote_create_done", (made, errors, outils.PREFIX + destination, outils.PREFIX + posixpath.dirname(source))))
+
     # ---------------------------------------------------------------- analyse
 
     @Slot(str)
@@ -628,10 +886,18 @@ class Backend(QObject):
         self._start_scan(options)
 
     def _start_scan(self, options: dict) -> None:
-        if self.scanning or self.publishing:
+        if self.scanning or self.publishing or self.tool_busy:
             return
-        folder = Path(str(options.get("folder") or "").strip())
-        if not str(folder) or not folder.is_dir():
+        folder_text = str(options.get("folder") or "").strip()
+        remote_folder = outils.remote_path(folder_text)
+        data_text = str(options.get("data_dir") or "").strip()
+        remote_data = outils.remote_path(data_text)
+        if (remote_folder or remote_data) and not self.seedbox.connected:
+            self.emit("alert", title="Seedbox déconnectée",
+                      message="Connectez la seedbox depuis l'explorateur (à droite, « Seedbox ») puis relancez l'analyse.")
+            return
+        folder = Path(folder_text) if not remote_folder else None
+        if folder is not None and (not folder_text or not folder.is_dir()):
             self.emit("alert", title="Dossier introuvable", message="Choisissez le dossier qui contient vos .torrent.")
             return
         csv_text = str(options.get("csv") or "").strip()
@@ -642,18 +908,21 @@ class Backend(QObject):
             except (SystemExit, OSError, UnicodeDecodeError) as exc:
                 self.emit("alert", title="CSV illisible", message=str(exc))
                 return
-        data_text = str(options.get("data_dir") or "").strip()
-        if data_text and not Path(data_text).is_dir():
+        if data_text and not remote_data and not Path(data_text).is_dir():
             self.emit("alert", title="Dossier des données introuvable", message=data_text)
             return
         seed_config = core.Config(**{**self.config.__dict__})
-        seed_config.data_dir = data_text or None
+        seed_config.data_dir = None if remote_data else data_text or None
         seed_config.seed_check = str(options.get("seed_mode") or "rapide")
         try:
             seeding = core.seed_settings(seed_config)
         except core.seed.SeedError as exc:
             self.emit("alert", title="Vérification du seed", message=str(exc))
             return
+        self.scan_cancel.clear()
+        seeding.cancel = self.scan_cancel.is_set
+        if remote_data:
+            seeding.remote_verify = self.seedbox.verifier(remote_data, self.scan_cancel.is_set)
         mode = str(options.get("tmdb_mode") or DEFAULT_TMDB_MODE)
         self.config.tmdb_mode = mode if mode in core.tmdb.MODE_LABELS else DEFAULT_TMDB_MODE
         tmdb_client = None
@@ -685,32 +954,68 @@ class Backend(QObject):
         except (TypeError, ValueError):
             limit = 0
         recursive = options.get("recursive", True) is not False
+        pack_kind = str(options.get("pack_kind") or "")
+        pack_kind = pack_kind if pack_kind in PACK_KINDS and pack_kind else None
 
+        self._clear_stage()
+        if remote_folder:
+            self.stage = tempfile.TemporaryDirectory(prefix="veldra-seedbox-")
+            folder = Path(self.stage.name)
+        assert folder is not None
+        self.scan_remote = remote_folder
         self.folder = folder
         self.seeding = seeding
-        self.config.data_dir = data_text or None
+        self.config.data_dir = None if remote_data else data_text or None
         self.scan_options = {**options, "tmdb_key": ""}
         self.prefs.update({
-            "folder": str(folder), "data_dir": data_text, "csv": csv_text, "seed_mode": seed_config.seed_check,
+            "folder": folder_text, "data_dir": data_text, "pack_kind": pack_kind or "", "csv": csv_text, "seed_mode": seed_config.seed_check,
             "tmdb_mode": self.config.tmdb_mode, "visibility": visibility, "recursive": recursive, "limit": limit,
         })
         self.save_prefs()
         self.items.clear()
         self.order.clear()
         self.scanning = True
-        self.emit("scan_started", folder=str(folder))
-        self.log(f"Analyse de {folder} …")
+        self.emit("scan_started", folder=folder_text)
+        self.log(f"Analyse de {folder_text} …")
         self._refresh()
         threading.Thread(
             target=self._scan_worker,
-            args=(folder, recursive, limit, forced, visibility, overrides, seeding, tmdb_client),
+            args=(folder, recursive, limit, forced, visibility, overrides, seeding, tmdb_client, remote_folder, pack_kind),
             daemon=True,
         ).start()
 
+    def _display_path(self, path: Path) -> str:
+        """Chemin réel d'un .torrent : sur la seedbox s'il y a été copié pour l'analyse."""
+        if self.stage is not None and self.scan_remote and self.folder is not None:
+            try:
+                relative = path.relative_to(self.folder).as_posix()
+            except ValueError:
+                return str(path)
+            return outils.PREFIX + self.scan_remote.rstrip("/") + "/" + relative
+        return str(path)
+
+    def _clear_stage(self) -> None:
+        if self.stage is not None:
+            core._DIR_LISTING_CACHE.clear()
+            self.stage.cleanup()
+            self.stage = None
+
+    @Slot()
+    def scanCancel(self) -> None:  # noqa: N802
+        if self.scanning:
+            self.scan_cancel.set()
+            self.log("Arrêt de l'analyse demandé…", "warn")
+
     def _scan_worker(self, folder: Path, recursive: bool, limit: int, forced: Optional[str], visibility: str,
-                     overrides: dict, seeding: "core.seed.SeedSettings", tmdb_client) -> None:
+                     overrides: dict, seeding: "core.seed.SeedSettings", tmdb_client,
+                     remote_folder: Optional[str] = None, pack_kind: Optional[str] = None) -> None:
+        cancel = self.scan_cancel.is_set
         try:
-            files = core.discover_torrents(folder, recursive)
+            if remote_folder:
+                self.queue.put(("info", "Seedbox : copie des .torrent (et de leurs NFO et images) pour l'analyse…"))
+                files = self.seedbox.stage_torrents(remote_folder, folder, recursive, limit, cancel)
+            else:
+                files = core.discover_torrents(folder, recursive, cancel=cancel)
             total = len(files)
             if limit > 0:
                 files = files[:limit]
@@ -718,11 +1023,13 @@ class Backend(QObject):
             self.queue.put(("info", f"Filtre : {core.VISIBILITY_LABELS[visibility]}. Seed : {core._seed_label(seeding)}."))
             filtered = 0
             for index, torrent_path in enumerate(files, start=1):
+                core.seed.check_cancel(cancel)
                 try:
                     relative = torrent_path.relative_to(folder)
                 except ValueError:
                     relative = torrent_path
-                item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog)
+                item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog,
+                                          pack_kind=pack_kind)
                 manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
                 if manual:
                     merged = dict(overrides)
@@ -732,14 +1039,20 @@ class Backend(QObject):
                     filtered += 1
                 else:
                     core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
+                    if item.tmdb_season_counts and not manual:
+                        override = core.find_override(relative, overrides)
+                        core.validate_preview_category(item, self.config, override, forced, self.catalog,
+                                                       pack_kind=pack_kind)
                     core.apply_site_tmdb(item, self.config)
                     core.apply_seed_check(item, seeding)
                     self.queue.put(("row", item))
                 if index % 10 == 0 or index == len(files):
                     self.queue.put(("progress", (index, len(files))))
             self.queue.put(("scan_done", (len(files), total, filtered)))
+        except core.seed.ScanCancelled:
+            self.queue.put(("scan_cancelled", None))
         except Exception as exc:  # noqa: BLE001
-            self.queue.put(("scan_fatal", str(exc)))
+            self.queue.put(("scan_cancelled", None) if self.scan_cancel.is_set() else ("scan_fatal", str(exc)))
 
     # ------------------------------------------------------------------ lignes
 
@@ -805,7 +1118,7 @@ class Backend(QObject):
         return json.dumps({
             "row": self._row(item_id),
             "lines": lines,
-            "path": str(item.path),
+            "path": self._display_path(item.path),
             "description": description,
             "info_hash": meta.info_hash if meta else "",
             "error": re.sub(r"\s*\(double-cliquez[^)]*\)", " : à choisir avec « Corriger »", item.error or ""),
@@ -928,7 +1241,7 @@ class Backend(QObject):
         errors = sum(1 for i in self.order if not self._sendable(self.items[i]))
         self.emit(
             "status", connected=self.connected, scanning=self.scanning, publishing=self.publishing,
-            creating=self.creating, sendable=sendable, errors=errors, total=len(self.order),
+            creating=self.creating, tool=self.tool_busy, sendable=sendable, errors=errors, total=len(self.order),
             can_publish=self.connected and not self.scanning and not self.publishing and not self.upload_blocked and sendable > 0,
             blocked=self.upload_blocked or "",
         )
@@ -1088,6 +1401,18 @@ class Backend(QObject):
             options = json.loads(options_json)
         except ValueError:
             return
+        if self.tool_busy or self.scanning:
+            self.toast("Une opération est déjà en cours : attendez sa fin.", "warn")
+            return
+        if outils.is_remote(str(options.get("source") or "")) or outils.is_remote(str(options.get("output") or "")):
+            announce = str(options.get("announce") or "").strip()
+            if not announce and self.account and self.account.announce_urls:
+                announce = self.account.announce_urls[0]
+            if not announce:
+                self.emit("alert", title="Adresse d'annonce", message="Connectez-vous à Veldra (ou collez votre adresse d'annonce) pour créer un torrent privé sur la seedbox.")
+                return
+            self._remote_create(options, announce)
+            return
         source = Path(str(options.get("source") or "").strip())
         output_text = str(options.get("output") or "").strip()
         if not str(source) or not source.exists():
@@ -1236,6 +1561,54 @@ class Backend(QObject):
             self.log(f"Terminé : {done} inspecté(s), {filtered} filtré(s), {invalid} format(s) invalide(s), "
                      f"{errors} erreur(s).", "ok")
             self.emit("scan_done", done=done, total=total, filtered=filtered, invalid=invalid, errors=errors, ready=ready)
+            self._refresh()
+        elif kind == "log":
+            message, level = payload
+            self.log(message, level)
+        elif kind == "seedbox_fingerprint":
+            values, fingerprint = payload
+            self.emit("seedbox", state="fingerprint", fingerprint=fingerprint, values=values)
+        elif kind == "seedbox_failed":
+            self.log(f"Seedbox : {payload}", "error")
+            self.emit("seedbox", state="error", message=str(payload))
+        elif kind == "seedbox_connected":
+            values, password = payload
+            remember = bool(values.get("remember"))
+            self.prefs["seedbox"] = {k: values[k] for k in ("host", "port", "user", "fingerprint")} | {"remember": remember}
+            try:
+                if remember and password:
+                    prefs_store.store_secret("seedbox_password", password)
+                elif not remember:
+                    prefs_store.delete_secret("seedbox_password")
+            except OSError as exc:
+                self.log(f"Mot de passe de la seedbox non mémorisé : {exc.__class__.__name__}", "warn")
+            self.save_prefs()
+            self.log(f"Seedbox connectée : {self.seedbox.label()}.", "ok")
+            self.emit("seedbox", state="connected", seedbox=self._seedbox_state())
+        elif kind == "tool_progress":
+            tool, index, total, name = payload
+            self.emit("tool_progress", tool=tool, index=index, total=total, name=name)
+        elif kind == "tool_done":
+            tool, message, ok = payload
+            self.tool_busy = ""
+            self.log(message, "ok" if ok else "warn")
+            self.emit("tool_done", tool=tool, message=message, ok=ok)
+            self._refresh()
+        elif kind == "remote_create_done":
+            made, errors, output, parent = payload
+            self.creating = False
+            self.tool_busy = ""
+            for name in made:
+                self.log(f"Créé sur la seedbox : {name}", "ok")
+            for error in errors:
+                self.log(f"Non créé : {error}", "warn")
+            self.emit("create_done", made=len(made), errors=errors, output=output, data_parent=parent)
+            self._refresh()
+        elif kind == "scan_cancelled":
+            self.scanning = False
+            self.log("Analyse arrêtée.", "warn")
+            self.emit("scan_done", done=len(self.order), total=len(self.order), filtered=0, invalid=0, errors=0,
+                      ready=sum(1 for i in self.order if self._sendable(self.items[i])), cancelled=True)
             self._refresh()
         elif kind == "scan_fatal":
             self.scanning = False
@@ -1511,11 +1884,14 @@ class DesktopWindow(QMainWindow):
             self.backend.emit("escape")
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if not self.allow_close and (self.backend.publishing or self.backend.creating):
+        if not self.allow_close and (self.backend.publishing or self.backend.creating or self.backend.tool_busy):
             event.ignore()
             self.backend.emit("confirm_quit")
             return
         self.backend.save_prefs()
+        self.backend.scan_cancel.set()
+        self.backend.seedbox.close()
+        self.backend._clear_stage()
         self.site.setPage(None)
         self.shell.setPage(None)
         super().closeEvent(event)

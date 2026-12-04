@@ -1,0 +1,301 @@
+"""Outils avancés de l'interface bureau : seedbox SFTP, client BitTorrent, NFO.
+
+Ce module ne dépend pas de Qt : le pont (`veldra_desktop`) l'appelle depuis
+ses fils de travail. Les chemins distants s'écrivent `sftp:/chemin/absolu`
+pour se distinguer des chemins locaux dans toute l'interface.
+
+Les outils Node.js de `preparation/` (envoi aux clients, analyse FFmpeg)
+sont lancés avec leurs données sur l'entrée standard, jamais en arguments.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import veldra_upload as core
+import veldra_sftp as sftp
+import veldra_rutorrent as rutorrent
+
+PREFIX = "sftp:"
+CLIENT_TYPES = {"qbittorrent": "qBittorrent", "transmission": "Transmission", "rutorrent": "ruTorrent"}
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def is_remote(path: str) -> bool:
+    return isinstance(path, str) and path.startswith(PREFIX + "/")
+
+
+def remote_path(path: str) -> Optional[str]:
+    return path[len(PREFIX):] if is_remote(path) else None
+
+
+def tools_dir(base: Path) -> Path:
+    """Dossier des outils Node : embarqué dans l'exécutable, sinon à côté."""
+    bundled = Path(getattr(sys, "_MEIPASS", "")) / "preparation"
+    if getattr(sys, "_MEIPASS", None) and bundled.is_dir():
+        return bundled
+    return base / "preparation"
+
+
+def node_executable(base: Path) -> Optional[str]:
+    runtime = tools_dir(base) / "runtime" / "node.exe"
+    if sys.platform == "win32" and runtime.is_file():
+        return str(runtime)
+    return shutil.which("node")
+
+
+def run_node(base: Path, script: str, payload: dict, timeout: float) -> dict:
+    node = node_executable(base)
+    script_path = tools_dir(base) / script
+    if not node:
+        raise ValueError("Node.js 22 ou plus récent est nécessaire pour cet outil (nodejs.org).")
+    if not script_path.is_file():
+        raise ValueError("Outils de préparation introuvables à côté de Veldra Upload.")
+    try:
+        result = subprocess.run([node, str(script_path)], input=json.dumps(payload), text=True, encoding="utf-8",
+                                capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
+        response = json.loads(result.stdout or "{}")
+    except subprocess.TimeoutExpired:
+        raise ValueError("L'outil n'a pas répondu à temps.") from None
+    except (OSError, ValueError):
+        raise ValueError("Réponse illisible de l'outil de préparation.") from None
+    if not isinstance(response, dict):
+        raise ValueError("Réponse illisible de l'outil de préparation.")
+    if result.returncode and not response.get("error"):
+        response["error"] = "L'outil a échoué."
+    return response
+
+
+def fingerprint_of(session: "sftp.SftpSession") -> str:
+    key = session.transport.get_remote_server_key().asbytes()
+    return "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode("ascii").rstrip("=")
+
+
+# ---------------------------------------------------------------------------
+# Seedbox
+# ---------------------------------------------------------------------------
+
+
+class Seedbox:
+    """Une connexion SFTP partagée par l'explorateur, l'analyse et la création."""
+
+    def __init__(self) -> None:
+        self.session: Optional[sftp.SftpSession] = None
+        self.profile: dict[str, Any] = {}
+        self.password = ""
+        self.lock = threading.RLock()
+
+    @property
+    def connected(self) -> bool:
+        with self.lock:
+            return bool(self.session and self.session.transport.is_active())
+
+    def label(self) -> str:
+        return f"{self.profile.get('user', '')}@{self.profile.get('host', '')}" if self.profile else ""
+
+    def connect(self, host: str, port: int, user: str, password: str, fingerprint: str) -> str:
+        """Ouvre la connexion. Lève `sftp.FingerprintRequired` à la première
+        connexion : l'empreinte doit être confirmée par l'utilisateur."""
+        session = sftp.connect(host.strip(), int(port), user.strip(), password, fingerprint.strip())
+        with self.lock:
+            self.close()
+            self.session = session
+            self.profile = {"host": host.strip(), "port": int(port), "user": user.strip(),
+                            "fingerprint": fingerprint.strip()}
+            self.password = password
+            return session.home
+
+    def close(self) -> None:
+        with self.lock:
+            if self.session is not None:
+                try:
+                    self.session.close()
+                except Exception:  # noqa: BLE001 - fermeture best effort
+                    pass
+            self.session = None
+            self.password = ""
+
+    def require(self) -> "sftp.SftpSession":
+        if not self.connected:
+            raise sftp.SftpError("Seedbox déconnectée : reconnectez-la depuis l'explorateur.")
+        assert self.session is not None
+        return self.session
+
+    def list_directory(self, path: str, show_hidden: bool = False, limit: int = 3000) -> dict:
+        """Même format que `veldra_system.list_directory`, chemins préfixés."""
+        folder = remote_path(path) or "/"
+        entries: list[dict] = []
+        error = ""
+        truncated = False
+        try:
+            with self.lock:
+                session = self.require()
+                folder = session.directory(folder)
+                raw = session.entries(folder)
+            for entry in raw:
+                name = entry.filename
+                if not sftp.valid_segment(name) or (not show_hidden and name.startswith(".")):
+                    continue
+                if len(entries) >= limit:
+                    truncated = True
+                    break
+                is_dir = stat.S_ISDIR(entry.st_mode or 0)
+                if not is_dir and not stat.S_ISREG(entry.st_mode or 0):
+                    continue
+                from veldra_system import file_kind
+                entries.append({
+                    "name": name,
+                    "path": PREFIX + posixpath.join(folder, name),
+                    "dir": is_dir,
+                    "size": 0 if is_dir else int(entry.st_size or 0),
+                    "modified": int(entry.st_mtime or 0),
+                    "kind": file_kind(Path(name), is_dir),
+                })
+        except (sftp.SftpError, OSError, EOFError) as exc:
+            error = str(exc) if isinstance(exc, sftp.SftpError) else f"Lecture distante impossible : {exc.__class__.__name__}"
+        entries.sort(key=lambda e: (not e["dir"], e["name"].casefold()))
+        parent = posixpath.dirname(folder) if folder != "/" else None
+        crumbs = []
+        current = folder
+        while True:
+            crumbs.append({"label": posixpath.basename(current) or self.label() or "/", "path": PREFIX + current})
+            if current == "/":
+                break
+            current = posixpath.dirname(current)
+        crumbs.reverse()
+        return {
+            "path": PREFIX + folder,
+            "parent": PREFIX + parent if parent else None,
+            "entries": entries,
+            "error": error,
+            "truncated": truncated,
+            "torrents": sum(1 for e in entries if e["kind"] == "torrent"),
+            "crumbs": crumbs,
+            "remote": True,
+        }
+
+    def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int, cancel) -> list[Path]:
+        with self.lock:
+            session = self.require()
+        return session.stage_torrents(folder, destination, recursive, limit, cancel=cancel)
+
+    def verifier(self, folder: str, cancel) -> Callable[[Any, str], str]:
+        session = self.require()
+
+        def verify(meta: Any, mode: str) -> str:
+            with self.lock:
+                return session.verify_data(meta, folder, mode, cancel=cancel)
+        return verify
+
+    def create_torrent(self, source: str, destination: str, announce: str, pack: bool,
+                       progress: Callable[[int, int], None]) -> str:
+        with self.lock:
+            session = self.require()
+            return session.create_torrent(source, destination, announce, pack=pack, progress=progress)
+
+    def save_torrent(self, destination: str, name: str, data: bytes) -> str:
+        with self.lock:
+            return self.require().save_created_torrent(destination, name, data)
+
+    def is_directory(self, path: str) -> bool:
+        with self.lock:
+            try:
+                return stat.S_ISDIR(self.require().client.lstat(path).st_mode)
+            except (OSError, sftp.SftpError):
+                return False
+
+    def node_credentials(self) -> dict:
+        """Accès SFTP pour l'analyse FFmpeg à distance (outil Node)."""
+        with self.lock:
+            session = self.require()
+            fingerprint = fingerprint_of(session)
+        return {"host": self.profile.get("host"), "port": int(self.profile.get("port", 22)),
+                "username": self.profile.get("user"), "password": self.password, "fingerprint": fingerprint}
+
+
+# ---------------------------------------------------------------------------
+# Client BitTorrent
+# ---------------------------------------------------------------------------
+
+
+def client_folder(data_dir: str, profile: dict) -> str:
+    """Dossier des données tel que le client le voit (seedbox : chemin distant)."""
+    value = (data_dir or "").strip()
+    remote = remote_path(value)
+    if remote is None:
+        return value
+    account = str(profile.get("username") or "").strip()
+    match = re.fullmatch(r"/home[0-9]+/([^/]+)(/.*)?", remote)
+    if profile.get("type") == "rutorrent" and account and match and match[1] == account:
+        return f"/home/{account}{match[2] or ''}"
+    return remote
+
+
+def check_client_profile(profile: dict) -> dict:
+    kind = str(profile.get("type") or "")
+    if kind not in CLIENT_TYPES:
+        raise ValueError("Choisissez le client : qBittorrent, Transmission ou ruTorrent.")
+    address = str(profile.get("address") or "").strip()
+    if not re.match(r"https?://", address):
+        raise ValueError("Saisissez l'adresse complète du client (https://…).")
+    return {"type": kind, "address": address, "username": str(profile.get("username") or "").strip(),
+            "password": str(profile.get("password") or "")}
+
+
+def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: str) -> str:
+    """Ajoute un .torrent au client, à l'arrêt ; retourne un résumé lisible."""
+    meta = item.meta
+    if meta is None:
+        raise ValueError("torrent illisible")
+    if not re.match(r"^(/|[A-Za-z]:[\\/]|\\\\)", folder or ""):
+        raise ValueError("indiquez le dossier des données tel que le client le voit (chemin absolu)")
+    raw = core.read_regular_file(item.path, core.MAX_TORRENT_BYTES)
+    if hashlib.sha256(raw).hexdigest() != meta.file_digest:
+        raise ValueError("torrent modifié depuis l'analyse : relancez l'analyse")
+    response = run_node(base, "send-client.mjs", {
+        "profile": check_client_profile(profile), "folder": folder,
+        "torrent": base64.b64encode(raw).decode("ascii"), "hash": meta.info_hash, "digest": meta.file_digest,
+    }, timeout=720)
+    if response.get("error"):
+        raise ValueError(str(response["error"]))
+    status = "déjà présent" if response.get("duplicate") else "ajouté"
+    verification = response.get("verification")
+    if verification == "started":
+        status += ", vérifié et démarré"
+    elif verification:
+        status += ", vérification à terminer dans le client"
+    elif not response.get("duplicate"):
+        status += " à l'arrêt : lancez la vérification puis démarrez-le"
+    return status
+
+
+def create_with_rutorrent(profile: dict, source: str, announce: str, progress: Callable[[], None]) -> bytes:
+    return rutorrent.create_pack(check_client_profile(profile), source, announce, progress)
+
+
+# ---------------------------------------------------------------------------
+# NFO (rapport technique FFmpeg)
+# ---------------------------------------------------------------------------
+
+
+def media_report(base: Path, source: str, seedbox: Optional[Seedbox] = None) -> dict:
+    remote = remote_path(source)
+    payload: dict[str, Any] = {"file": remote or source, "sftp": None}
+    if remote is not None:
+        if seedbox is None:
+            raise ValueError("Seedbox déconnectée.")
+        payload["sftp"] = seedbox.node_credentials()
+    response = run_node(base, "media-local.mjs", payload, timeout=120)
+    if response.get("error") or not response.get("description"):
+        raise ValueError(str(response.get("error") or "Analyse impossible : vérifiez le fichier et FFmpeg (ffprobe)."))
+    return response

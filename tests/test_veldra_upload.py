@@ -407,3 +407,40 @@ class CliTests(TorrentFixtureMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
+    def make_pack(self, names, title="Malcolm.Life's.Still.Unfair.S01.MULTi.1080p.WEB.H264"):
+        info = self.valid_info(name=title.encode(), private=True)
+        del info[b"length"]
+        info[b"files"] = [{b"path": [part.encode() for part in name.split("/")], b"length": 100} for name in names]
+        return core.read_torrent(self.write_torrent("pack.torrent", info))
+
+    def test_four_episode_pack_with_and_without_tmdb(self):
+        meta = self.make_pack([f"Malcolm.S01E{i:02d}.mkv" for i in range(1, 5)])
+        self.assertEqual(core.pack_seasons(meta), {1})
+        self.assertEqual(core.infer_series_pack(meta, meta.name), "Pack en cours")
+        self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 4}), "Saison complète")
+        self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 8}), "Pack en cours")
+
+    def test_parent_season_and_episode_only(self):
+        meta = self.make_pack(["Episode 1.mkv", "Episode 2.mkv", "sample.mkv"])
+        self.assertEqual(core.pack_episode_map(meta), {1: {1, 2}})
+        self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 2}), "Saison complète")
+
+    def test_auto_keeps_manual_override(self):
+        meta = self.make_pack(["S01E01.mkv", "S01E02.mkv"])
+        names = ["Épisode", "Saison complète", "Plusieurs saisons", "Série complète", "Pack en cours"]
+        group = core.AttributeGroup(id=1, slug="decoupage", name="Découpage", required=True,
+                                    values={i: (core._slug(n), n) for i,n in enumerate(names,1)})
+        catalog = core.Catalog(categories={1: core.Category(1,"series","Séries",groups=[group])}, has_attribute_info=True)
+        args = (core.Config(), None, meta.name, 1, catalog, meta)
+        self.assertEqual(core.resolve_attributes(*args)[0], [5])
+        self.assertEqual(core.resolve_attributes(*args, season_counts={1: 2})[0], [2])
+        self.assertEqual(core.resolve_attributes(*args, pack_kind="Série complète", season_counts={1: 2})[0], [4])
+        manual = (core.Config(), {"attributes": "decoupage:Série complète"}, meta.name, 1, catalog, meta)
+        self.assertEqual(core.resolve_attributes(*manual, season_counts={1: 2})[0], [4])
+
+    def test_multiple_seasons_and_explicit_integrale(self):
+        meta = self.make_pack(["S01/S01E01.mkv","S02/S02E01.mkv"], "Test")
+        self.assertEqual(core.infer_series_pack(meta, meta.name), "Plusieurs saisons")
+        self.assertEqual(core.infer_series_pack(meta, "Test.Integrale"), "Série complète")

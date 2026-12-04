@@ -53,6 +53,8 @@
     <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.2l2 2h8.8A1.5 1.5 0 0 1 21 9.5V11M3 7.5V18l3-6h15l-3 7H4.5"/></symbol>
     <symbol id="i-data" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7.5" ry="2.8"/><path d="M4.5 6v12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V6M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/></symbol>
     <symbol id="i-pen" viewBox="0 0 24 24"><path d="m4 20 4.5-1L19 8.5 15.5 5 5 15.5zM13.5 7l3.5 3.5"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="6.5" rx="1.5"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.5"/><path d="M7 7.2h.01M7 16.7h.01M11 7.2h6M11 16.7h6"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.7M12 17h.01"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.2 13 5.6 15.4 6.6 13 7.6 12 10 11 7.6 8.6 6.6 11 5.6z"/></symbol>
@@ -226,7 +228,8 @@
         </div>
         <div class="row">
           <button class="btn btn--ghost btn--sm" id="create-btn"><svg><use href="#i-hammer"/></svg>Créer des .torrent</button>
-          <button class="btn btn--ghost btn--sm" id="export-btn"><svg><use href="#i-export"/></svg>Exporter le CSV</button>
+          <button class="btn btn--ghost btn--sm" id="client-btn"><svg><use href="#i-client"/></svg>Envoyer au client</button>
+          <button class="btn btn--ghost btn--sm" id="tools-btn" aria-haspopup="menu"><svg><use href="#i-sliders"/></svg>Outils</button>
           <span class="grow"></span>
           <button class="btn btn--danger" id="stop-btn" hidden>Arrêter</button>
           <button class="btn btn--primary btn--publish" id="publish-btn" disabled><svg><use href="#i-upload"/></svg><span id="publish-label">Publier</span></button>
@@ -241,7 +244,8 @@
         </header>
         <div class="sheet__body" id="sheet-body"></div>
         <footer class="sheet__foot">
-          <button class="btn btn--ghost btn--sm" id="sheet-show">Montrer dans l'explorateur</button>
+          <button class="btn btn--ghost btn--sm" id="sheet-show" title="Montrer le .torrent dans l'explorateur">Montrer</button>
+          <button class="btn btn--ghost btn--sm" id="sheet-client"><svg><use href="#i-client"/></svg>Envoyer au client</button>
           <button class="btn btn--primary btn--sm" id="sheet-edit"><svg><use href="#i-pen"/></svg>Corriger</button>
         </footer>
       </aside>
@@ -306,6 +310,8 @@
 <nav class="menu" id="start-menu" role="menu" hidden>
   <div class="menu__who" id="menu-who"></div>
   <button role="menuitem" data-action="settings"><svg><use href="#i-settings"/></svg>Paramètres</button>
+  <button role="menuitem" data-action="seedbox"><svg><use href="#i-server"/></svg><span id="menu-seedbox">Connecter une seedbox</span></button>
+  <button role="menuitem" data-action="theme"><svg><use href="#i-theme"/></svg><span id="menu-theme">Thème clair</span></button>
   <button role="menuitem" data-action="help"><svg><use href="#i-help"/></svg>Mode d'emploi</button>
   <button role="menuitem" data-action="update"><svg><use href="#i-reload"/></svg>Rechercher une mise à jour</button>
   <button role="menuitem" data-action="about"><svg><use href="#i-spark"/></svg>À propos</button>

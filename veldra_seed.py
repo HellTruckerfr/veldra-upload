@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 SEED_MODES = ("off", "fichiers", "rapide", "complet")
 SAMPLE_PIECES = 8
@@ -41,6 +41,15 @@ QBT_SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP", "checkin
 
 class SeedError(ValueError):
     """Le torrent n'est pas en état d'être partagé : il ne faut pas l'envoyer."""
+
+
+class ScanCancelled(RuntimeError):
+    """Cancellation is not a missing or corrupted torrent."""
+
+
+def check_cancel(cancel=None):
+    if cancel is not None and cancel():
+        raise ScanCancelled("Analyse annulée")
 
 
 def normalize_mode(value: Any) -> str:
@@ -80,17 +89,16 @@ def _file_paths(meta: Any, data_dir: Path) -> list[tuple[Optional[Path], int]]:
     root = _content_root(meta, data_dir)
     if not meta.multi_file:
         return [(root, meta.files[0][1])]
-    pads = getattr(meta, "pad_indices", frozenset())
-    return [
-        (None if index in pads else root.joinpath(*segments), length)
-        for index, (segments, length) in enumerate(meta.files)
-    ]
+    padding = getattr(meta, "padding_indexes", ())
+    return [(None if index in padding else root.joinpath(*segments), length)
+            for index, (segments, length) in enumerate(meta.files)]
 
 
-def _check_sizes(files: list[tuple[Optional[Path], int]]) -> None:
+def _check_sizes(files: list[tuple[Path, int]], cancel=None) -> None:
     missing: list[str] = []
     wrong: list[str] = []
     for path, length in files:
+        check_cancel(cancel)
         if path is None:
             continue
         try:
@@ -117,7 +125,8 @@ def _piece_indices(count: int, mode: str) -> list[int]:
     return sorted({round(i * step) for i in range(SAMPLE_PIECES)})
 
 
-def _read_span(files: list[tuple[Optional[Path], int]], offset: int, length: int, handles: dict) -> bytes:
+def _read_span(files: list[tuple[Any, int]], offset: int, length: int, handles: dict,
+               opener: Callable = lambda path: path.open("rb"), read_range: Optional[Callable] = None) -> bytes:
     """Lit `length` octets à la position `offset` du contenu concaténé."""
     chunks: list[bytes] = []
     position = 0
@@ -129,13 +138,22 @@ def _read_span(files: list[tuple[Optional[Path], int]], offset: int, length: int
             start_in_file = max(0, offset - position)
             take = min(size - start_in_file, length)
             if path is None:
-                data = bytes(take)  # remplissage BEP 47 : des zéros
-            else:
-                handle = handles.get(path)
-                if handle is None:
-                    handle = handles[path] = path.open("rb")
+                chunks.append(bytes(take))
+                offset += take
+                length -= take
+                position = end
+                continue
+            handle = handles.get(path)
+            if handle is None:
+                # Les lots peuvent contenir des milliers de petits fichiers.
+                if len(handles) >= 8:
+                    handles.pop(next(iter(handles))).close()
+                handle = handles[path] = opener(path)
+            if read_range is None:
                 handle.seek(start_in_file)
                 data = handle.read(take)
+            else:
+                data = read_range(handle, start_in_file, take)
             chunks.append(data)
             offset += take
             length -= take
@@ -143,25 +161,50 @@ def _read_span(files: list[tuple[Optional[Path], int]], offset: int, length: int
     return b"".join(chunks)
 
 
-def verify_local_data(meta: Any, data_dir: Path, mode: str) -> str:
+def verify_local_data(meta: Any, data_dir: Path, mode: str, *, cancel=None) -> str:
     """Vérifie les données ; retourne un résumé ou lève SeedError."""
     if mode == "off":
         return ""
     if not data_dir.is_dir():
         raise SeedError(f"dossier des données introuvable : {data_dir}")
 
+    # Les noms du .torrent ne doivent pas sortir du dossier choisi, même
+    # via un chemin absolu ou un lien symbolique.
+    data_dir = data_dir.resolve()
+    segments = [meta.root_name] + [part for path, _ in meta.files for part in path]
+    if any(not part or part in (".", "..") or any(c in part for c in ("/", "\\", ":", "\0")) for part in segments):
+        raise SeedError("chemin de données invalide dans le torrent")
     files = _file_paths(meta, data_dir)
-    _check_sizes(files)
+    for path, _ in files:
+        check_cancel(cancel)
+        if path is None:
+            continue
+        try:
+            path.resolve().relative_to(data_dir)
+        except (ValueError, OSError) as exc:
+            raise SeedError("chemin de données hors du dossier choisi") from exc
+        if any(data_dir.joinpath(*path.relative_to(data_dir).parts[:depth]).is_symlink()
+               for depth in range(1, len(path.relative_to(data_dir).parts) + 1)):
+            raise SeedError("lien symbolique refusé dans les données")
+    _check_sizes(files, cancel)
     if mode == "fichiers":
         return "données présentes (tailles conformes)"
 
+    return verify_pieces(meta, files, mode, cancel=cancel)
+
+
+def verify_pieces(meta: Any, files: list[tuple[Any, int]], mode: str,
+                  opener: Callable = lambda path: path.open("rb"), *,
+                  read_range: Optional[Callable] = None, cancel=None) -> str:
     indices = _piece_indices(meta.piece_count, mode)
     handles: dict = {}
     try:
         for index in indices:
+            check_cancel(cancel)
             offset = index * meta.piece_length
             length = min(meta.piece_length, meta.size - offset)
-            data = _read_span(files, offset, length, handles)
+            data = _read_span(files, offset, length, handles, opener, read_range)
+            check_cancel(cancel)
             expected = meta.pieces[index * 20:(index + 1) * 20]
             if len(data) != length or hashlib.sha1(data).digest() != expected:
                 raise SeedError(
@@ -187,7 +230,7 @@ def validate_client_url(url: str) -> str:
     cleaned = str(url).strip().rstrip("/")
     parts = urllib.parse.urlparse(cleaned)
     host = (parts.hostname or "").lower()
-    if not host:
+    if not host or parts.username or parts.password or parts.query or parts.fragment:
         raise SeedError(f"adresse qBittorrent invalide : {url!r}")
     if parts.scheme == "https":
         return cleaned
@@ -203,6 +246,11 @@ def validate_client_url(url: str) -> str:
     raise SeedError("adresse qBittorrent refusée : https, ou http sur la machine ou le réseau local uniquement")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class QBittorrent:
     """Accès minimal en lecture à l'interface Web de qBittorrent."""
 
@@ -212,7 +260,7 @@ class QBittorrent:
         self.password = password
         self.timeout = timeout
         self._jar = http.cookiejar.CookieJar()
-        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
+        self._opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPCookieProcessor(self._jar))
         self._logged_in = False
 
     def _call(self, path: str, data: Optional[dict] = None) -> tuple[int, bytes]:
@@ -272,17 +320,24 @@ class SeedSettings:
     mode: str = "off"
     data_dir: Optional[Path] = None
     client: Optional[QBittorrent] = None
+    remote_verify: Optional[Callable[[Any, str], str]] = None
+    cancel: Optional[Callable[[], bool]] = None
 
     @property
     def enabled(self) -> bool:
-        return (self.mode != "off" and self.data_dir is not None) or self.client is not None
+        return (self.mode != "off" and (self.data_dir is not None or self.remote_verify is not None)) or self.client is not None
 
 
 def check_seed(meta: Any, settings: SeedSettings) -> str:
     """Toutes les vérifications demandées ; lève SeedError au premier échec."""
     notes: list[str] = []
+    check_cancel(settings.cancel)
     if settings.mode != "off" and settings.data_dir is not None:
-        notes.append(verify_local_data(meta, settings.data_dir, settings.mode))
+        notes.append(verify_local_data(meta, settings.data_dir, settings.mode, cancel=settings.cancel))
+    check_cancel(settings.cancel)
+    if settings.mode != "off" and settings.remote_verify is not None:
+        notes.append(settings.remote_verify(meta, settings.mode))
+    check_cancel(settings.cancel)
     if settings.client is not None:
         notes.append(settings.client.check_seeding(meta.info_hash))
     return " ; ".join(note for note in notes if note)

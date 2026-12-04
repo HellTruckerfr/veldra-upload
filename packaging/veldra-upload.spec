@@ -18,8 +18,11 @@ ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - fourni par PyInstaller
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "veldra_ui"), "veldra_ui")],
-    hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin"],
+    # Outils Node de préparation (envoi aux clients BitTorrent, NFO FFmpeg) :
+    # lancés avec le Node.js du système, embarqués avec leurs dépendances.
+    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")],
+    hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
+                   "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine", "paramiko"],
     excludes=[
         "PySide6.QtQuick3D", "PySide6.Qt3DCore", "PySide6.QtCharts", "PySide6.QtGraphs",
         "PySide6.QtMultimedia", "PySide6.QtPdf", "PySide6.QtSql", "PySide6.QtTest",

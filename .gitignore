@@ -1,4 +1,4 @@
-# Données locales : jeton, état, rapports
+# DonnÃ©es locales : jeton, Ã©tat, rapports
 config.json
 tmdb.key
 state.json
@@ -16,3 +16,8 @@ dist/
 # Spécification de construction suivie (voir packaging/)
 !packaging/*.spec
 .venv*/
+state-*.json
+.state-*.json.*.tmp
+*.dpapi
+node_modules/
+.venv-fusion/

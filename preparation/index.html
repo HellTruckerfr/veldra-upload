@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Veldra Upload — local</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/ui.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Veldra Upload</h1>
+    </header>
+    <nav id="workflowNav" aria-label="Étapes de l’uploader">
+      <button type="button" class="secondary" data-screen="files" aria-controls="filesScreen" aria-current="step">Fichiers</button>
+      <button type="button" class="secondary" data-screen="prepare" aria-controls="prepareScreen">Préparer</button>
+      <button type="button" class="secondary" data-screen="send" aria-controls="sendScreen">Envoyer</button>
+      <button type="button" class="secondary" data-screen="settings" aria-controls="settingsScreen">Réglages</button>
+    </nav>
+    <p id="status" role="status" aria-live="polite"></p>
+    <section id="filesScreen">
+    <h2>Choisir les fichiers</h2>
+    <details class="panel">
+      <summary>Connexion à une seedbox (SFTP)</summary>
+      <form id="seedboxForm" autocomplete="off">
+        <div class="grid">
+          <label>Serveur<input id="sftpHost" required placeholder="seedbox.exemple.net"></label>
+          <label>Port<input id="sftpPort" type="number" min="1" max="65535" value="22" required></label>
+          <label>Nom d’utilisateur<input id="sftpUser" required></label>
+          <label>Mot de passe<input id="sftpPassword" type="password" required></label>
+        </div>
+        <p id="sftpFingerprint" hidden></p>
+        <label class="check"><input id="sftpRemember" type="checkbox"> Mémoriser cette connexion et le dernier dossier analysé</label>
+        <label class="check"><input id="sftpAutoConnect" type="checkbox" disabled> Connecter automatiquement la seedbox au démarrage</label>
+        <div class="actions">
+          <button id="sftpConnect">Connecter</button>
+          <button id="sftpSaved" type="button" class="secondary" hidden>Utiliser la connexion mémorisée</button>
+          <button id="sftpForget" type="button" class="secondary" hidden>Effacer la connexion mémorisée</button>
+          <button id="sftpDisconnect" type="button" class="secondary" hidden>Déconnecter la seedbox</button>
+        </div>
+      </form>
+    </details>
+    <details class="panel" id="seedClients">
+      <summary>Clients BitTorrent</summary>
+      <p>Ajoutez les clients de votre PC ou de votre seedbox. Vous pouvez les mémoriser sur ce compte Windows.</p>
+      <ul id="connectedClients" hidden></ul>
+      <p id="clientProfileStatus" role="status"></p>
+      <div id="clientSettings" class="grid"></div>
+    </details>
+    <form id="scan" class="panel">
+      <label id="folderLabel" for="folder">Dossier des releases sur ce PC</label>
+      <div class="actions">
+        <input id="folder" required placeholder="C:\Releases">
+        <button id="pickFile" type="button" class="secondary">Un seul fichier…</button>
+        <button id="pick" type="button" class="secondary">Un dossier entier…</button>
+        <button id="renameMedia" type="button" class="secondary">Renommer les vidéos…</button>
+        <button>Analyser</button>
+      </div>
+      <div class="grid">
+        <label for="seriesPack">Contenu du dossier
+          <select id="seriesPack">
+            <option value="">Lot de fichiers et dossiers</option>
+            <option value="Saison complète">Une saison complète</option>
+            <option value="Plusieurs saisons">Plusieurs saisons</option>
+            <option value="Série complète">Série complète (intégrale)</option>
+          </select>
+        </label>
+        <label id="seasonNumberField" for="seasonNumber" hidden>Numéro de saison
+          <input id="seasonNumber" type="number" min="1" max="999" step="1" disabled>
+        </label>
+      </div>
+      <label class="check"><input id="autoTechnical" type="checkbox" checked> Analyser une vidéo par release</label>
+      <label class="check"><input id="autoDescriptions" type="checkbox" checked> Rechercher les descriptions avec TMDB ou OMDb si une clé est disponible</label>
+    </form>
+    <div id="releaseNavigation" class="panel" hidden>
+      <label for="releaseJump">Fichiers analysés</label>
+      <div class="actions">
+        <select id="releaseJump"></select>
+        <button id="previousRelease" type="button" class="secondary">← Précédente</button>
+        <button id="nextRelease" type="button" class="secondary">Suivante →</button>
+        <button id="openRelease" type="button">Ouvrir la fiche</button>
+      </div>
+      <label class="check"><input id="showAllReleases" type="checkbox"> Afficher toute la liste</label>
+    </div>
+    </section>
+    <section id="settingsScreen" hidden>
+    <h2>Réglages de l’uploader</h2>
+      <div class="panel"><button id="checkFusionUpdate" type="button" class="secondary">Rechercher une mise à jour</button><p id="fusionUpdateStatus" role="status"></p></div>
+    <div id="mediaToolSetup" class="panel" hidden>
+      <p id="mediaToolStatus" role="status">Installez FFmpeg sur ce PC pour analyser les vidéos et leurs pistes.</p>
+      <button id="installMediaTool" type="button" class="secondary">Installer FFmpeg avec WinGet</button>
+      <a href="https://ffmpeg.org/download.html#build-windows" target="_blank" rel="noreferrer">Téléchargements FFmpeg</a>
+    </div>
+    <div class="panel">
+      <label for="torrentDestination">Dossier Windows des fichiers .torrent (facultatif)</label>
+      <div class="actions">
+        <input id="torrentDestination" placeholder="Par défaut : .veldra-torrents dans le dossier analysé">
+        <button id="pickDestination" type="button" class="secondary">Choisir le dossier…</button>
+      </div>
+      <p>Les torrents de ce dossier sont retrouvés pendant l’analyse. Les nouveaux y sont enregistrés.</p>
+      <p id="destinationScanStatus" role="status"></p>
+    </div>
+    </section>
+    <dialog id="folderPicker" aria-labelledby="pickerTitle">
+      <h2 id="pickerTitle">Choisir un dossier</h2>
+      <form id="browseForm">
+        <label for="browsePath">Chemin du dossier ou du lecteur</label>
+        <div class="actions">
+          <input id="browsePath" placeholder="D:\Releases">
+          <button>Ouvrir</button>
+        </div>
+      </form>
+      <p id="browseStatus" role="status"></p>
+      <label id="fileFilterLabel" hidden>Rechercher un fichier
+        <input id="fileFilter" type="search" placeholder="Tapez une partie du nom">
+      </label>
+      <div id="browseEntries"></div>
+      <div class="actions">
+        <button id="browseCancel" type="button" class="secondary">Annuler</button>
+        <button id="browseSelect" type="button">Choisir ce dossier</button>
+      </div>
+    </dialog>
+    <div id="createProgress" hidden>
+      <label id="createProgressLabel" for="createBar">Création du torrent</label>
+      <progress id="createBar" max="100" value="0"></progress>
+      <button id="cancelCreation" type="button" class="secondary" hidden>Annuler</button>
+    </div>
+    <section id="prepareScreen" hidden>
+      <p id="prepareEmpty" class="panel">Choisissez et analysez un fichier ou un dossier dans Fichiers.</p>
+      <section id="workspace" hidden>
+      <details id="metadataSettings" class="panel">
+        <summary>Tracker et clés de recherche</summary>
+        <div class="grid">
+          <div>
+            <label>URL d’annonce du tracker
+              <input id="tracker" type="password" placeholder="https://tracker.example.invalid/announce" autocomplete="off">
+            </label>
+            <label class="check"><input id="trackerRemember" type="checkbox"> Mémoriser l’URL d’annonce</label>
+          </div>
+          <div>
+            <label>Clé API OMDb (facultative)
+              <input id="omdbKey" type="password" autocomplete="off">
+            </label>
+            <label class="check"><input id="omdbRemember" type="checkbox"> Mémoriser la clé OMDb</label>
+          </div>
+          <div>
+            <label>Clé API TMDB v3 (facultative)
+              <input id="tmdbKey" type="password" autocomplete="off">
+            </label>
+            <label class="check"><input id="tmdbRemember" type="checkbox"> Mémoriser la clé TMDB</label>
+          </div>
+        </div>
+        <button id="saveMetadataKeys" type="button" class="secondary" data-unavailable="true" disabled>Enregistrer les préférences</button>
+        <p id="metadataKeysStatus" role="status"></p>
+        <p>L’adresse complète sert à créer les nouveaux torrents privés. Les recherches TMDB et OMDb utilisent le titre de la fiche. OMDb peut aussi utiliser l’identifiant IMDb.</p>
+      </details>
+      <details id="catalogSettings" class="panel">
+        <summary>Catégories Veldra</summary>
+        <p>Importez le formulaire Veldra complet, enregistré en HTML avec Ctrl+S, pour récupérer les catégories et leurs détails obligatoires.</p>
+        <div class="actions">
+          <button type="button" class="secondary" id="importCategories">Importer les catégories…</button>
+          <input id="categoryFile" type="file" accept=".html,.htm,text/html" hidden>
+        </div>
+        <p id="categoryStatus" role="status"></p>
+      </details>
+      <section>
+        <div class="heading">
+          <div><h2>Lot de releases</h2><p id="counts"></p></div>
+          <button type="button" id="export" class="secondary">Exporter le lot JSON (facultatif)</button>
+        </div>
+        <div class="panel lot-actions">
+          <h3>Actions du dossier</h3>
+          <label class="check"><input id="authorized" type="checkbox"> Je suis autorisé à partager ces fichiers.</label>
+          <p id="lotSourceScope" class="muted"></p>
+          <div class="actions">
+            <button type="button" id="applyWebDl">Appliquer WEB-DL au dossier</button>
+            <button type="button" id="showPublishPanel" class="secondary">Aller à l’envoi</button>
+          </div>
+          <p id="lotActionStatus" role="status"></p>
+          <details>
+            <summary>Autre source ou catégorie</summary>
+            <div id="bulkCategory" class="actions" hidden>
+              <label for="lotCategory">Catégorie du lot</label>
+              <select id="lotCategory"></select>
+              <button type="button" class="secondary" id="applyCategory">Appliquer aux fiches sans catégorie</button>
+            </div>
+            <div id="bulkSource" class="actions" hidden>
+              <label for="lotSource">Source du lot</label>
+              <select id="lotSource"></select>
+              <button type="button" class="secondary" id="applySource">Appliquer la source</button>
+            </div>
+          </details>
+          <div class="actions">
+            <button id="selectMissingTorrents" type="button" class="secondary">Cocher les fiches sans torrent</button>
+            <button id="clearTorrentSelection" type="button" class="secondary">Décocher la création</button>
+            <button id="generate" type="button" class="secondary">Créer les torrents cochés</button>
+            <button id="generateMissing" type="button">Créer tous les torrents manquants</button>
+          </div>
+          <p id="torrentSelectionCount" role="status"></p>
+        </div>
+        <details id="publishPanel" class="panel lot-actions" open>
+          <summary>Envoi vers Veldra</summary><p>Les droits du compte et les catégories sont contrôlés par le moteur Veldra Upload.</p>
+          <div id="veldraConnection" class="panel"><h3>Connexion Veldra</h3><label>Destination <select id="publishDestination">
+            <option value="test">Veldra TEST sur ce PC</option>
+            <option value="production">Veldra en production</option>
+          </select></label>
+          <label>Jeton API personnel <input id="publishToken" type="password" maxlength="512" autocomplete="off"></label>
+          <div class="actions">
+            <button type="button" class="secondary" id="rememberPublishToken">Mémoriser le jeton</button>
+            <button type="button" class="secondary" id="forgetPublishToken" hidden>Oublier le jeton</button>
+          </div>
+          <button id="connectVeldraCatalog" type="button">Connecter Veldra et charger les catégories</button>
+          <p id="publishTokenStatus" class="muted" role="status"></p></div>
+          <button id="openVeldraSettings" type="button" class="secondary">Connexion / destination Veldra</button>
+          <div class="actions">
+            <button type="button" id="selectReadyToPublish" class="secondary">Cocher les fiches prêtes</button>
+            <button type="button" id="clearPublishSelection" class="secondary">Décocher l’envoi</button>
+            <button type="button" id="publishSelected" class="secondary">Envoyer les fiches cochées</button>
+            <button type="button" id="publishAllReady">Envoyer toutes les fiches prêtes</button>
+          </div>
+          <p id="publishFeedback" role="status" aria-live="polite"></p>
+        </details>
+        <div id="releases"></div>
+      </section>
+      <details class="panel">
+        <summary>Torrents détectés ou créés</summary>
+        <div id="torrents"></div>
+      </details>
+      <details class="panel">
+        <summary>Mise en seed avec qBittorrent ou ruTorrent</summary>
+        <ol>
+          <li>Vérifiez les données dans cet outil et exportez le torrent choisi.</li>
+          <li>Dans qBittorrent, ajoutez le torrent arrêté. Renseignez le dossier de données indiqué, conservez la disposition originale et lancez une vérification forcée.</li>
+          <li>Dans ruTorrent, ajoutez le torrent avec démarrage désactivé et renseignez le dossier correspondant vu par rTorrent. Si le serveur est distant, saisissez son chemin dans le lot et vérifiez que les données y existent déjà. Lancez une vérification dans le client.</li>
+          <li>Démarrez le seed après avoir obtenu 100 % dans le client.</li>
+        </ol>
+      </details>
+      <details id="warningBox" class="panel" hidden><summary>Avertissements d’analyse</summary><ul id="warnings"></ul></details>
+      </section>
+    </section>
+    <section id="sendScreen" hidden>
+      <h2>Envoyer</h2>
+      <div id="clientSendPanel" class="panel lot-actions" hidden>
+        <h3>Client BitTorrent</h3>
+        <div class="grid">
+          <label>Fiche <select id="clientSendRelease"></select></label>
+          <label>Client <select id="clientSendTarget"></select></label>
+        </div>
+        <label for="clientSendFolder">Dossier des données tel que le client le voit</label>
+        <div class="actions">
+          <input id="clientSendFolder" autocomplete="off" spellcheck="false" aria-describedby="clientFolderHelp">
+          <button id="pickClientFolder" type="button" class="secondary">Parcourir…</button>
+        </div>
+        <p id="clientFolderHelp" class="muted">Choisissez le dossier parent des données. Pour un client distant, Parcourir utilise votre seedbox SFTP ; le chemin reste modifiable.</p>
+        <div class="actions">
+          <button type="button" id="sendToClient" class="secondary">Envoyer la fiche affichée</button>
+          <button type="button" id="selectAllClientTorrents" class="secondary">Tout sélectionner</button>
+          <button type="button" id="sendClientBatch">Envoyer les torrents sélectionnés</button>
+        </div>
+        <details id="clientBatchDetails">
+          <summary id="clientBatchSummary">Sélection des torrents</summary>
+          <div class="actions">
+            <button type="button" id="clearClientTorrents" class="secondary">Tout décocher</button>
+          </div>
+          <div id="clientBatchList"></div>
+        </details>
+        <p class="muted">Le dossier choisi s’applique aussi aux fiches qui partagent le même dossier source et n’ont pas de chemin personnalisé.</p>
+        <p id="clientSendStatus" role="status"></p>
+      </div>
+      <p id="sendSelection" class="muted" role="status"></p>
+      <div id="sendVerification" class="actions" hidden>
+        <button id="verifySendOne" type="button" class="secondary">Vérifier la fiche affichée</button>
+        <button id="verifySendMissing" type="button">Vérifier les torrents non vérifiés</button>
+        <p id="sendVerificationStatus" role="status"></p>
+      </div>
+    </section>
+    <details id="credits" class="panel">
+      <summary>Crédits</summary>
+      <a href="https://www.themoviedb.org/" rel="noreferrer"><img src="/tmdb-logo.svg" width="100" alt="TMDB"></a>
+      <p lang="en">This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+    </details>
+    <dialog id="tmdbPicker" aria-labelledby="tmdbTitle">
+      <h2 id="tmdbTitle">Choisir une fiche TMDB</h2>
+      <div id="tmdbResults"></div>
+      <form method="dialog"><button class="secondary" value="">Annuler</button></form>
+    </dialog>
+  </main>
+</body>
+</html>

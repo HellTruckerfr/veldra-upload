@@ -40,14 +40,27 @@ class ParseTests(unittest.TestCase):
 
 
 class KeyTests(unittest.TestCase):
-    def test_saved_key_is_private(self) -> None:
+    def test_saved_key_is_private(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"VELDRA_TMDB_KEY": ""}):
-            path = tmdb.save_key(Path(tmp), "abc123")
-            self.assertEqual(tmdb.load_key(Path(tmp)), "abc123")
-            if os.name == "posix":
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            tmdb.forget_key(Path(tmp))
-            self.assertEqual(tmdb.load_key(Path(tmp)), "")
+            base = Path(tmp)
+            stored = {}
+            def save(name, values):
+                stored.clear()
+                stored.update(values)
+            with patch.object(tmdb.profiles, "save", side_effect=save), patch.object(tmdb.profiles, "load", side_effect=lambda name: stored.copy()), patch.object(tmdb.profiles, "profile_path", return_value=base / "tmdb.dpapi"):
+                legacy = tmdb.key_file(base)
+                legacy.write_text("abc123", encoding="utf8")
+                self.assertEqual(tmdb.load_key(base), "abc123")
+                self.assertFalse(legacy.exists())
+                self.assertTrue(tmdb.has_saved_key(base))
+                tmdb.forget_key(base)
+                self.assertEqual(tmdb.load_key(base), "")
+
+    def test_no_plaintext_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tmdb.profiles, "save", side_effect=OSError):
+            with self.assertRaises(OSError):
+                tmdb.save_key(Path(tmp), "abc123")
+            self.assertFalse(tmdb.key_file(Path(tmp)).exists())
 
     def test_empty_key_is_refused(self) -> None:
         with self.assertRaises(tmdb.TmdbError):

@@ -101,7 +101,8 @@ def is_frozen() -> bool:
 
 def _check_url(url: str) -> None:
     parts = urlparse(url)
-    if parts.scheme != "https" or (parts.hostname or "").lower() not in ALLOWED_HOSTS:
+    if (parts.scheme != "https" or (parts.hostname or "").lower() not in ALLOWED_HOSTS
+            or parts.username or parts.password or parts.port not in (None, 443) or parts.fragment):
         raise UpdateError(f"adresse de téléchargement refusée : {parts.scheme}://{parts.hostname}")
 
 
@@ -151,15 +152,27 @@ def fetch_latest_release() -> ReleaseInfo:
             checksums_url = str(asset.get("browser_download_url") or "")
 
     tag = str(data["tag_name"])
+    if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,3}", tag):
+        raise UpdateError("Tag de version non conforme.")
+    page = f"https://github.com/{REPOSITORY}/releases/tag/{tag}"
+    for url, name in ((asset_url, wanted), (checksums_url, CHECKSUMS_NAME)):
+        if url:
+            _check_release_asset(url, tag, name)
     return ReleaseInfo(
         version=tag.lstrip("v"),
         tag=tag,
-        page_url=str(data.get("html_url") or RELEASES_PAGE),
+        page_url=page,
         notes=str(data.get("body") or "")[:2000],
         asset_name=wanted,
         asset_url=asset_url or None,
         checksums_url=checksums_url or None,
     )
+
+
+def _check_release_asset(url: str, tag: str, name: str) -> None:
+    expected = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
+    if url != expected:
+        raise UpdateError("Fichier de mise à jour hors du dépôt autorisé.")
 
 
 def check_for_update(current: str) -> Optional[ReleaseInfo]:
@@ -215,6 +228,8 @@ def download_and_verify(
     if not release.checksums_url:
         raise UpdateError(f"{CHECKSUMS_NAME} absent de la Release : mise à jour refusée")
 
+    _check_release_asset(release.asset_url, release.tag, release.asset_name)
+    _check_release_asset(release.checksums_url, release.tag, CHECKSUMS_NAME)
     with _open(release.checksums_url, "text/plain") as response:
         checksums = response.read(64 * 1024).decode("utf-8", "replace")
     expected = expected_checksum(checksums, release.asset_name)
@@ -289,3 +304,4 @@ def update_executable(release: ReleaseInfo, progress: Optional[Callable[[int, in
     target = Path(sys.executable).resolve()
     downloaded = download_and_verify(release, target.parent, progress)
     return install(downloaded, target)
+

@@ -62,6 +62,16 @@ class UrlTests(unittest.TestCase):
 
 
 class DownloadTests(unittest.TestCase):
+    def test_wrong_repository_is_rejected(self):
+        item = release()
+        item.asset_url = item.asset_url.replace(updater.REPOSITORY, "other/repo")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(updater, "_open") as opener:
+            with self.assertRaises(updater.UpdateError):
+                updater.download_and_verify(item, Path(tmp))
+            opener.assert_not_called()
+
+
+
     def run_download(self, payload: bytes, sums: str):
         def fake_open(url: str, accept: str):
             return FakeResponse(sums.encode() if url.endswith("SHA256SUMS.txt") else payload)
