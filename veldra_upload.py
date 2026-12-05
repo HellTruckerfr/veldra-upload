@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.2"
+__version__ = "2.1.3"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -215,6 +215,7 @@ class Config:
     # Le site accepte 10 publications par minute et par jeton : 6,5 s de pause
     # gardent une marge.
     delay_seconds: float = 6.5
+    adaptive_upload_rate: bool = True
     timeout_seconds: float = 90.0
     max_retries: int = 3
     recursive: bool = True
@@ -254,6 +255,7 @@ class Config:
     qbittorrent_password: str = ""
     # Après l'envoi, demande au site combien de seeders voit le tracker.
     seeders_check_after_upload: bool = True
+    require_seed_verification: bool = True
     # Reconnaissance automatique des attributs (nom, NFO, MediaInfo).
     auto_attributes: bool = True
     use_mediainfo: bool = True
@@ -874,6 +876,16 @@ def _request(
                 f"redirection HTTP {exc.code} refusée ({location or 'sans adresse'}) : "
                 "vérifiez base_url (https, sans chemin superflu)"
             ) from exc
+        if exc.code == 429 and exc.headers:
+            retry_after = exc.headers.get("Retry-After", "")
+            if retry_after.isascii() and retry_after.isdecimal():
+                try:
+                    data = json.loads(payload)
+                except (ValueError, UnicodeError):
+                    data = {}
+                if isinstance(data, dict):
+                    data["retry_after"] = max(int(retry_after), _int_or_none(data.get("retry_after")) or 0)
+                    payload = json.dumps(data).encode("utf-8")
         return exc.code, payload
     except urllib.error.URLError as exc:
         reason = exc.reason
@@ -931,6 +943,25 @@ def _multipart(
     chunks.append(f"--{boundary}--\r\n".encode())
 
     return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+def adapt_upload_rate(config: Config, status: int, payload: dict) -> None:
+    """Accélération progressive, avec plafond prudent et recul sur quota."""
+    if not config.adaptive_upload_rate:
+        return
+    if status == 429:
+        limit = _int_or_none(payload.get("limit_per_minute"))
+        # Le quota général peut également inclure les contrôles de seed.
+        minimum = 60 / limit * 1.1 if limit and limit > 0 else 1.0
+        config._upload_minimum = max(0.75, minimum)
+        config.delay_seconds = max(minimum, min(60.0, config.delay_seconds * 2), 1.0)
+        config._upload_successes = 0
+    elif status == 201:
+        successes = getattr(config, "_upload_successes", 0) + 1
+        if successes >= 10:
+            config.delay_seconds = max(getattr(config, "_upload_minimum", 0.75), config.delay_seconds * 0.8)
+            successes = 0
+        config._upload_successes = successes
 
 
 def upload_torrent(
@@ -1022,6 +1053,8 @@ def upload_torrent(
             data = {"raw": text[:500]}
         if not isinstance(data, dict):
             data = {"raw": data}
+
+        adapt_upload_rate(config, status, data)
 
         # Une limite de débit n'est pas une panne : on attend davantage de fois.
         allowed = config.max_retries + (5 if status == 429 else 0)
@@ -2432,6 +2465,29 @@ def check_seeders_after_upload(config: Config, torrent_ids: list[Any]) -> dict[A
     return result
 
 
+def check_account_seed_batch(config: Config, torrent_ids: list[Any]) -> list[str]:
+    """Vérifie au plus trois torrents pour le compte du jeton."""
+    ids = list(dict.fromkeys(int(i) for i in torrent_ids))
+    if not 1 <= len(ids) <= 3:
+        raise ValueError("Un à trois torrents sont requis.")
+    query = ",".join(str(i) for i in ids)
+    try:
+        status, payload = _request(
+            "GET", f"{config.base_url}/api/v1/torrents/seed-status?ids={query}",
+            config.token, config.timeout_seconds,
+        )
+        data = _error_payload(payload).get("items", {}) if status == 200 else {}
+    except (TransportError, ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    labels = {
+        "seed": "en seed sur Veldra avec votre compte",
+        "no_seed": "ATTENTION : aucune annonce en seed de votre compte ; vérifiez le client. La première annonce peut être différée.",
+    }
+    return [f"Torrent {i} : {labels.get(str(data.get(str(i))), 'état inconnu : vérification du tracker indisponible')}" for i in ids]
+
+
 def discover_torrents(directory: Path, recursive: bool, *, cancel=None) -> list[Path]:
     pattern = "**/*.torrent" if recursive else "*.torrent"
     paths = []
@@ -2690,6 +2746,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.delay is not None:
         config.delay_seconds = max(0.0, args.delay)
+        config.adaptive_upload_rate = False
     config.recursive = not args.no_recursive
 
     torrents: list[Path] = list(args.file)
@@ -2791,6 +2848,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("Envoi annulé : rien n'a été envoyé.", file=sys.stderr)
                 return 4
 
+    if not dry_run and to_send and config.require_seed_verification and not seeding.enabled:
+        print("Publication bloquée : indiquez les données à vérifier (--donnees DOSSIER ou qbittorrent_url).", file=sys.stderr)
+        return 4
+
     if not dry_run and to_send and not args.yes:
         if not confirm_upload(to_send, config.base_url):
             print("Annulé : rien n'a été envoyé.")
@@ -2820,7 +2881,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 index, len(items), item, args, config, dry_run, uploads, state, report, counters
             )
             if torrent_id not in (None, ""):
-                published.append(torrent_id)
+                if config.seeders_check_after_upload:
+                    published.append(torrent_id)
+                    if len(published) == 3:
+                        for message in check_account_seed_batch(config, published):
+                            print(message, flush=True)
+                        published.clear()
     except KeyboardInterrupt:
         interrupted = True
         print("\nInterrompu : le rapport contient les fichiers déjà traités.", file=sys.stderr)
@@ -2834,14 +2900,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"\nRapport écrit : {report_path}")
 
     if published and config.seeders_check_after_upload and not interrupted and not stopped:
-        print("\nSeeders vus par le tracker :")
-        for torrent_id, seeders in check_seeders_after_upload(config, published).items():
-            if seeders is None:
-                print(f"  id {torrent_id} : inconnu")
-            elif seeders == 0:
-                print(f"  id {torrent_id} : 0 — ajoutez le .torrent du site à votre client et laissez-le en seed")
-            else:
-                print(f"  id {torrent_id} : {seeders} seeder(s)")
+        for message in check_account_seed_batch(config, published):
+            print(message, flush=True)
 
     print("\nRésumé")
     print("-" * 70)
@@ -3076,7 +3136,7 @@ def send_item(
         message = account.blocking_reason() or message
     return SendResult("failed", report_status, f"✗ HTTP {status} — {message[:300]}", message,
                       response.get("id", ""), status, response,
-                      fatal=status in (401, 403, 404) and code in FATAL_ERRORS)
+                      fatal=status == 429 or (status in (401, 403, 404) and code in FATAL_ERRORS))
 
 
 def _tmdb_summary(info: dict[str, Any]) -> str:

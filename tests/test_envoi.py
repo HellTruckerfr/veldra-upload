@@ -111,6 +111,10 @@ class FakeServer:
             return 200, json.dumps(self.categories).encode()
         if method == "GET" and url.endswith("/api/v1/moi"):
             return 200, json.dumps(self.account).encode()
+        if method == "GET" and "/api/v1/torrents/seed-status?ids=" in url:
+            self.seeder_checks = getattr(self, "seeder_checks", 0) + 1
+            ids = url.split("ids=", 1)[1].split(",")
+            return 200, json.dumps({"items": {i: "seed" for i in ids}}).encode()
         if method == "GET" and "/api/v1/torrents/" in url:
             self.seeder_checks = getattr(self, "seeder_checks", 0) + 1
             return 200, json.dumps({"id": int(url.rsplit("/", 1)[1]), "seeders": 1}).encode()
@@ -135,7 +139,7 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("VELDRA_BASE_URL", None)
         (self.folder / "config.json").write_text(
-            json.dumps({"base_url": "https://veldra.cc", "default_category": "autres"}),
+            json.dumps({"base_url": "https://veldra.cc", "default_category": "autres", "require_seed_verification": False}),
             encoding="utf-8",
         )
 
@@ -200,7 +204,7 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertEqual(server.post_calls, 1)
         self.assertEqual(self.report()[0]["status"], "active")
         self.assertEqual(list(self.state()["uploads"].values())[0]["id"], 42)
-        self.assertIn("id 42 : 1 seeder(s)", output)
+        self.assertIn("Torrent 42 : en seed sur Veldra avec votre compte", output)
 
     def test_offline_and_send_are_incompatible(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())

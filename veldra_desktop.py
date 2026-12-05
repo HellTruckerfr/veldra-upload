@@ -1298,6 +1298,8 @@ class Backend(QObject):
             return json.dumps({"error": "Connectez-vous pour publier."}, ensure_ascii=False)
         if self.upload_blocked:
             return json.dumps({"error": self.upload_blocked}, ensure_ascii=False)
+        if self.config.require_seed_verification and not self.seeding.enabled:
+            return json.dumps({"error": "Indiquez le dossier des données et activez leur vérification avant publication."}, ensure_ascii=False)
         try:
             state = core.load_state(self.state_path)
         except SystemExit as exc:
@@ -1365,6 +1367,8 @@ class Backend(QObject):
     def publishStart(self, drafts_json: str) -> str:  # noqa: N802
         if not self.connected or self.publishing or self.scanning or self.upload_blocked:
             return "La publication est indisponible pour le moment."
+        if self.config.require_seed_verification and not self.seeding.enabled:
+            return "Indiquez le dossier des données et activez leur vérification avant publication."
         try:
             state = core.load_state(self.state_path)
         except SystemExit as exc:
@@ -1430,15 +1434,27 @@ class Backend(QObject):
                     break
                 item = self.items[item_id]
                 self.queue.put(("publish_progress", (index, len(ids), item.path.name)))
+                core.apply_seed_check(item, self.seeding)
+                if item.error:
+                    self.queue.put(("log", (f"{item.path.name} : {item.error}", "warn")))
+                    self.queue.put(("row_updated_seed", item_id))
+                    counters["failed"] = counters.get("failed", 0) + 1
+                    report.add(file=item.path, info_hash=item.meta.info_hash, title=item.title,
+                               category=item.category_slug, status="failed", message=item.error)
+                    continue
                 result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
                 counters[result.counter] = counters.get(result.counter, 0) + 1
                 if result.counter in ("sent", "pending") and result.torrent_id not in (None, ""):
-                    published.append(result.torrent_id)
+                    if self.config.seeders_check_after_upload:
+                        published.append(result.torrent_id)
                 meta = item.meta
                 report.add(file=item.path, info_hash=meta.info_hash if meta else "", title=item.title,
                            category=item.category_slug, status=result.report_status,
                            http_status=result.http_status, id=result.torrent_id, message=result.message[:300])
                 self.queue.put(("published", (item_id, result)))
+                if len(published) == 3:
+                    self.queue.put(("tracker_seed", core.check_account_seed_batch(self.config, published)))
+                    published.clear()
                 if result.fatal:
                     self.queue.put(("publish_blocked", result.message))
                     self.stop_requested.set()
@@ -1448,15 +1464,7 @@ class Backend(QObject):
                     while time.monotonic() < deadline and not self.stop_requested.is_set():
                         time.sleep(0.2)
             if published and self.config.seeders_check_after_upload and not self.stop_requested.is_set():
-                self.queue.put(("info", "Seeders vus par le tracker :"))
-                for torrent_id, seeders in core.check_seeders_after_upload(self.config, published).items():
-                    if seeders is None:
-                        text = "inconnu"
-                    elif seeders == 0:
-                        text = "0 — ajoutez le .torrent du site à votre client et laissez-le en seed"
-                    else:
-                        text = f"{seeders} seeder(s)"
-                    self.queue.put(("info", f"  id {torrent_id} : {text}"))
+                self.queue.put(("tracker_seed", core.check_account_seed_batch(self.config, published)))
         except Exception as exc:  # noqa: BLE001
             self.queue.put(("info", f"Erreur pendant la publication : {exc.__class__.__name__} : {exc}"))
         finally:
@@ -1669,6 +1677,16 @@ class Backend(QObject):
     def _handle(self, kind: str, payload: Any) -> None:
         if kind == "info":
             self.log(str(payload))
+        elif kind == "tracker_seed":
+            warnings = 0
+            for message in payload:
+                warning = "ATTENTION" in message or "état inconnu" in message
+                self.log(message, "warn" if warning else "ok")
+                warnings += int(warning)
+            if warnings:
+                self.toast(f"Tracker Veldra : {warnings}/{len(payload)} torrent(s) sans seed confirmé. Consultez le journal.", "warn")
+        elif kind == "row_updated_seed":
+            self.emit("row_updated", row=self._row(payload))
         elif kind == "progress":
             done, total = payload
             self.emit("scan_progress", done=done, total=total)

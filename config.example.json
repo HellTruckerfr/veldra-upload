@@ -3,6 +3,7 @@
   "token": "",
   "default_category": "autres",
   "delay_seconds": 6.5,
+  "adaptive_upload_rate": true,
   "timeout_seconds": 90,
   "max_retries": 3,
   "recursive": true,
