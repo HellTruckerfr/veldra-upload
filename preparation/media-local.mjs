@@ -15,7 +15,7 @@ try {
   const release = lot.releases.find(item => item.name === source.path.basename(file));
   if (!release) throw Error();
   const report = await inspectMedia(lot, release, 0);
-  console.log(JSON.stringify({ description: report.description, detected: report.detected }));
+  console.log(JSON.stringify({ description: report.description, detected: report.detected, audioTracks: report.audioTracks, sourceTags: report.sourceTags }));
 } catch {
   console.log(JSON.stringify({ error: 'Analyse impossible. Vérifiez la connexion, le fichier et la disponibilité de FFmpeg.' }));
 } finally {

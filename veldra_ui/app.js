@@ -328,6 +328,7 @@ function wireDesk() {
         const actions = [
             { label: "Créer un NFO (rapport FFmpeg)", icon: "text", run: () => nfoModal({}) },
             { label: S.seedbox?.connected ? `Seedbox : ${S.seedbox.label}` : "Connecter une seedbox", icon: "server", run: () => (S.seedbox?.connected ? openDir(S.seedbox.home) : seedboxModal()) },
+            ...(!busy && S.system === "Windows" ? [{ label: "Renommer les médias…", icon: "text", run: () => renameModal() }] : []),
             ...(busy ? [] : [{ label: "Exporter le CSV", icon: "export", run: () => send("exportCsv") }]),
             { label: S.theme === "light" ? "Thème sombre" : "Thème clair", icon: "theme", run: () => applyTheme(S.theme === "light" ? "dark" : "light", true) },
         ];
@@ -1380,6 +1381,147 @@ function updateModal(u) {
 
 /* ------------------------------------------------------------------ Modales */
 
+async function renameModal() {
+    const m = modal({
+        title: "Renommer les médias", wide: true,
+        body: `<div class="rename-head"><span id="rename-status">Sélection du dossier…</span><progress id="rename-progress"></progress></div><div class="row"><span id="rename-tmdb-status">TMDB : vérification…</span><input class="input" type="password" id="rename-tmdb-key" placeholder="Clé TMDB (facultatif si mémorisée)"></div>
+          <div class="rename-workspace"><div class="rename-files">
+            <input class="input" id="rename-filter" placeholder="Filtrer les fichiers">
+            <div class="row"><button class="btn btn--ghost btn--sm" id="rename-all">Tout sélectionner</button><button class="btn btn--ghost btn--sm" id="rename-none">Tout désélectionner</button></div>
+            <div id="rename-list"></div></div>
+          <div class="rename-editor" id="rename-editor">Sélectionnez un fichier.</div></div>
+          <div class="row"><button class="btn btn--ghost" id="rename-bulk">Appliquer les champs communs à la sélection</button><button class="btn btn--primary" id="rename-apply" disabled>Vérifier et appliquer</button></div>`,
+        actions: [["Fermer"]],
+    });
+    m.classList.add("rename-modal");
+    m.dataset.kind = "rename";
+    m._renamePhase = "working";
+    m._rows = new Map(); m._selected = new Set(); m._current = null;
+    const list = $("#rename-list", m);
+    const format = row => {
+        const f = row.fields;
+        const part = value => String(value || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").match(/[A-Za-z0-9]+/g)?.join(".") || "";
+        const parts = f.kind === "video"
+            ? [part(f.title), f.marker || f.year, f.language, f.resolution, f.platform, f.source, f.audio, f.codec]
+            : [part(f.author), part(f.title), f.marker, f.year, f.language, f.kind === "audio" ? "AUDIOBOOK" : "", row.extension.slice(1).toUpperCase()];
+        return parts.filter(Boolean).join(".") + (f.group ? "-" + f.group : "") + row.extension;
+    };
+    const complete = row => row.fields.title.trim() && (row.fields.kind === "video"
+        ? (row.fields.marker || row.fields.year) && row.fields.language && row.fields.source && row.fields.resolution && row.fields.codec
+        : row.fields.author && row.fields.language);
+    function renderList() {
+        const filter = $("#rename-filter",m).value.toLowerCase();
+        list.innerHTML = [...m._rows.values()].filter(row => row.original.toLowerCase().includes(filter)).map(row =>
+            `<div class="rename-file${m._current === row.id ? " is-sel" : ""}" data-rename-id="${esc(row.id)}">
+              <input type="checkbox" aria-label="Sélectionner" ${m._selected.has(row.id) ? "checked" : ""}>
+              <button type="button" class="rename-file-name"><b>${esc(row.original)}</b><small>${esc(row.proposed)}</small><small>${complete(row) ? "Champs renseignés" : "À compléter"}</small></button></div>`).join("");
+        $$(".rename-file",list).forEach(el => {
+            const id=el.dataset.renameId;
+            $("input",el).onchange = e => { if(e.target.checked) m._selected.add(id); else m._selected.delete(id); updateButton(); };
+            $("button",el).onclick = () => { m._current=id; renderEditor(); renderList(); };
+        });
+        updateButton();
+    }
+    function updateButton() {
+        const count=m._selected.size;
+        const button=$("#rename-apply",m);
+        button.disabled=m._renamePhase!=="ready" || !count;
+        button.textContent=`Vérifier et appliquer (${count})`;
+    }
+    function renderEditor() {
+        const row=m._rows.get(m._current);
+        if (!row) return;
+        const f=row.fields, panel=$("#rename-editor",m);
+        const fields=f.kind==="video" ? [["title","Titre"],["year","Année"],["marker","Saison / épisode"],["language","Langue"],["resolution","Résolution"],["platform","Plateforme"],["source","Source"],["audio","Codec audio"],["codec","Codec vidéo"],["group","Groupe"]]
+            : [["author","Auteur"],["title","Titre"],["marker","Tome / intégrale"],["year","Année"],["language","Langue"],["group","Groupe"]];
+        panel.innerHTML=`<h4>${esc(row.original)}</h4><p class="field__help">${esc(row.note || "Informations à contrôler")}</p>
+          <label class="field">Type<select class="input" id="rename-kind">${[["video","Film / série"],["book","Livre"],["comic","BD"],["audio","Livre audio"]].map(([id,label])=>`<option value="${id}" ${id===f.kind?"selected":""}>${label}</option>`).join("")}</select></label>
+          <div class="rename-fields">${fields.map(([key,label])=>`<label class="field">${label}<input class="input" data-field="${key}" value="${esc(f[key])}"></label>`).join("")}</div>
+          ${f.kind==="video"?'<div class="row"><button class="btn btn--ghost" id="rename-tmdb-search">Rechercher sur TMDB</button>' + (f.tmdb_candidates?.length ? '<button class="btn btn--ghost" id="rename-tmdb-candidates">Voir les résultats TMDB</button>' : "") + '</div>':""}
+          ${f.kind==="video"?`<p class="field__help" id="rename-source-status">Source : ${esc(f.source_status || "à renseigner")}</p><div class="row"><button class="btn btn--ghost" id="rename-source-save">Confirmer et mémoriser la source</button><button class="btn btn--ghost" id="rename-source-bulk">Source pour la sélection</button></div>`:""}
+          <label class="field">Nom final (modifiable)<input class="input" id="rename-final" value="${esc(row.proposed)}" maxlength="255"></label>`;
+        const saveSource=$("#rename-source-save",panel);
+        if(saveSource) saveSource.onclick=async()=>{
+            if(!f.source.trim() || m._renamePhase!=="ready")return;
+            if(await call("renameRememberSource",row.id,f.source)){
+                f.source_status="confirmée par l'utilisateur";renderEditor();
+            }else alertModal("Source","Impossible de mémoriser cette source. Vérifiez sa valeur.");
+        };
+        const bulkSource=$("#rename-source-bulk",panel);
+        if(bulkSource) bulkSource.onclick=()=>{
+            if(!f.source.trim() || !m._selected.size)return;
+            modal({title:"Appliquer la source",body:`<p>Appliquer ${esc(f.source)} aux vidéos sélectionnées ? Les sources existantes seront remplacées.</p>`,actions:[["Annuler"],["Appliquer",()=>{for(const id of m._selected){const target=m._rows.get(id);if(target.fields.kind!=="video")continue;target.fields.source=f.source;target.fields.source_status="choisie manuellement";target.proposed=format(target);}renderEditor();renderList();},"primary"]]});
+        };
+        const cached=$("#rename-tmdb-candidates",panel);
+        if(cached) cached.onclick=()=>{if(m._renamePhase==="ready")renameEvent({type:"tmdb_results",id:row.id,results:f.tmdb_candidates});};
+        const search=$("#rename-tmdb-search",panel);
+        if(search) search.onclick=async()=>{
+            if(m._renamePhase!=="ready")return;
+            m._renamePhase="searching";updateButton();search.disabled=true;
+            if(!await call("renameSearch",row.id,f.title,f.marker?"tv":"movie",$("#rename-tmdb-key",m).value)){
+                m._renamePhase="ready";search.disabled=false;updateButton();
+            }
+        };
+        $("#rename-kind",panel).onchange=e=>{f.kind=e.target.value;row.proposed=format(row);renderEditor();renderList();};
+        $$("[data-field]",panel).forEach(input=>input.oninput=()=>{f[input.dataset.field]=input.value;if(input.dataset.field==="source"){f.source_status="choisie manuellement";$("#rename-source-status",panel).textContent="Source : choisie manuellement";}row.proposed=format(row);$("#rename-final",panel).value=row.proposed;renderList();});
+        $("#rename-final",panel).oninput=e=>{row.proposed=e.target.value;renderList();};
+    }
+    m._renderList=renderList; m._renderEditor=renderEditor;
+    m._selectTmdb=(row, match)=>{row.fields.title=match.title;if(match.year)row.fields.year=match.year;row.note="Titre TMDB sélectionné"+(match.year?" — année "+match.year:" — année absente de la fiche");row.proposed=format(row);renderEditor();renderList();};
+    $("#rename-filter",m).oninput=renderList;
+    $("#rename-all",m).onclick=()=>{for(const id of m._rows.keys())m._selected.add(id);renderList();};
+    $("#rename-none",m).onclick=()=>{m._selected.clear();renderList();};
+    $("#rename-bulk",m).onclick=()=>{
+        const src=m._rows.get(m._current); if(!src)return;
+        for(const id of m._selected){const row=m._rows.get(id);if(row.fields.kind!==src.fields.kind)continue;
+            for(const key of ["language","source","platform","group"])row.fields[key]=src.fields[key];if(row.fields.kind==="video")row.fields.source_status="choisie manuellement";
+            row.proposed=format(row);
+        }renderEditor();renderList();
+    };
+    $("#rename-apply",m).onclick=()=>{
+        const rows=[...m._selected].map(id=>m._rows.get(id));
+        const incomplete=rows.filter(row=>!complete(row));
+        if(incomplete.length){alertModal("Informations manquantes", `${incomplete.length} fichier(s) à compléter avant de renommer. Vérifiez les champs ou désélectionnez-les.`);return;}
+        modal({title:"Confirmer le renommage",wide:true,body:`<p>${rows.length} fichier(s). Vérifiez les noms et assurez-vous qu’ils ne sont pas utilisés par un torrent en cours de partage.</p><div class="rename-preview">${rows.map(row=>`<p>${esc(row.original)}<br><b>${esc(row.proposed)}</b></p>`).join("")}</div>`,
+            actions:[["Annuler"],["Appliquer",async()=>{
+                m._renamePhase="applying";updateButton();
+                $(".rename-workspace",m).inert=true;
+                if(!await call("renameReply",JSON.stringify(Object.fromEntries(rows.map(row=>[row.id,row.proposed]))))){m._renamePhase="ready";$(".rename-workspace",m).inert=false;updateButton();}
+            },"primary"]]});
+    };
+    const started=await call("renameLocalMedia",isRemote(ui.explorer.path)?"":(ui.explorer.path||""),S.tmdb_key_input||"");
+    if(!started){m.dataset.kind="";closeModal(m);}
+}
+
+function renameEvent(event) {
+    const m=$$("#modal-host .modal").find(el=>el.dataset.kind==="rename");
+    if(!m)return;
+    const status=$("#rename-status",m), progress=$("#rename-progress",m);
+    if(event.type==="tmdb_status"){ $("#rename-tmdb-status",m).textContent=event.text; }
+    else if(event.type==="tmdb_results"){
+        m._renamePhase="ready";m._renderEditor();m._renderList();
+        const row=m._rows.get(event.id);
+        if(row && event.results?.length){row.fields.tmdb_candidates=event.results;m._renderEditor();}
+        if(event.error || !event.results?.length){alertModal("TMDB",event.error||"Aucun résultat.");return;}
+        const choice=modal({title:"Choisir la fiche TMDB",body:event.results.map((match,i)=>`<label class="field"><input type="radio" name="rename-match" value="${i}" ${i===0?"checked":""}> ${esc(match.title)} (${esc(match.year||"?")}) — ${esc(match.original)}</label>`).join(""),actions:[["Annuler"],["Utiliser",()=>{m._selectTmdb(row,event.results[Number($("input:checked",choice).value)]);},"primary"]]});
+    }
+    else if(event.type==="row"){
+        m._rows.set(event.row.id,event.row);
+        progress.max=event.total;progress.value=event.done;status.textContent=`Analyse ${event.done} / ${event.total}`;
+        if(m._current===null){m._current=event.row.id;m._renderEditor();}
+        m._renderList();
+    }else if(event.type==="ready"){
+        m._renamePhase="ready";status.textContent=`${m._rows.size} fichier(s) — sélectionnez les fichiers à renommer.`;progress.hidden=true;m._renderList();
+    }else if(event.type==="error"){
+        m._renamePhase="ready";status.textContent=event.text;$(".rename-workspace",m).inert=false;m._renderList();
+    }else if(event.type==="complete"){
+        status.textContent=event.text;
+    }else if(event.type==="done"){
+        m._renamePhase="done";$("#rename-apply",m).disabled=true;
+        if(ui.explorer.path&&!isRemote(ui.explorer.path))openDir(ui.explorer.path,false);
+    }
+}
+
 function modal({ title, body, actions = [["Fermer"]], wide = false }) {
     const host = $("#modal-host");
     const el = document.createElement("div");
@@ -1405,6 +1547,10 @@ function modal({ title, body, actions = [["Fermer"]], wide = false }) {
 
 function closeModal(el) {
     if (!el || !el.isConnected) return;
+    if (el.dataset.kind === "rename") {
+        if (el._renamePhase === "applying") return;
+        if (el._renamePhase !== "done") send("renameAbort");
+    }
     el.remove();
     ui.modalDepth = Math.max(0, ui.modalDepth - 1);
     if (!ui.modalDepth) $("#scrim").hidden = true;
@@ -1433,6 +1579,7 @@ function toast(message, level = "info", buttons = [], timeout = 5200) {
 function onEvent(e) {
     switch (e.type) {
     case "log": addLog(e); break;
+    case "rename_event": renameEvent(e.event); break;
     case "toast": toast(e.message, e.level); break;
     case "alert": alertModal(e.title, e.message); break;
     case "window_state":

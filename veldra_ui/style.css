@@ -562,3 +562,23 @@ select.input option { background: var(--panel-solid); }
 .native-webview .login { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
 .native-webview :is(.screen, .sitewin) { animation: none; }
 .native-webview :is(.login__card, .app, .files, .taskbar, .sitewin, .scrim) { backdrop-filter: none; }
+
+.rename-log { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; padding: 12px; background: rgb(var(--deep) / 60%); border-radius: var(--radius-m); }
+.rename-preview { max-height: 45vh; overflow: auto; padding: 4px; display: grid; gap: 12px; }
+
+.rename-modal { width: min(1160px, 94vw); }
+.rename-modal .modal__body { display:flex; flex-direction:column; min-height:0; overflow:auto; }
+.rename-modal .modal__body > * { flex-shrink:0; }
+.rename-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+.rename-workspace { display:grid; grid-template-columns: minmax(230px, 1fr) minmax(320px, 1.3fr); gap:16px; min-height:0; align-items:start; }
+.rename-files, .rename-editor { min-width:0; border:1px solid var(--line); border-radius:12px; padding:13px; background:var(--panel-solid); }
+.rename-files { display:flex; flex-direction:column; gap:10px; }
+#rename-list { max-height:48vh; min-height:0; overflow:auto; }
+.rename-file { display:flex; align-items:center; gap:8px; padding:10px 5px; border-bottom:1px solid var(--line); }
+.rename-file.is-sel { background:rgb(79 124 255 / 14%); }
+.rename-file-name { display:grid; gap:4px; min-width:0; flex:1; text-align:left; border:0; background:transparent; color:var(--text); cursor:pointer; overflow-wrap:anywhere; }
+.rename-file-name small { color:var(--muted); }
+.rename-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.rename-editor { overflow:auto; max-height:60vh; }
+.rename-editor h4 { overflow-wrap:anywhere; margin:0 0 8px; }
+@media(max-width:850px){.rename-workspace{grid-template-columns:1fr}.rename-editor{max-height:45vh}}

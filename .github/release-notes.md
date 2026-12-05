@@ -1,6 +1,7 @@
-## Veldra Upload 2.1.3
+## Veldra Upload 2.1.4
 
-- Vérification des données avant publication.
-- Contrôle du seed du compte auprès de Veldra tous les trois torrents et en fin de lot, lorsque le serveur expose cette vérification. Une réponse indisponible ou une annonce encore absente déclenche un avertissement.
-- Rythme d’envoi adaptatif : accélération progressive, ralentissement sur HTTP 429 et prise en compte de Retry-After.
-- Arrêt du lot après épuisement des tentatives sur quota, avec conservation du rapport et de l’état de reprise.
+- **Renommage dans l’interface Windows** — aperçu modifiable pour les films, séries, livres, BD et livres audio, avec confirmation avant application et contrôle des conflits de noms.
+- **Recherche TMDB améliorée** — prise en compte des titres alternatifs, des accents et de la ponctuation. L’année est récupérée depuis la fiche lorsqu’elle est disponible. Les résultats ambigus restent à choisir.
+- **Audio dans le nom proposé** — ajout du codec et de la disposition des canaux lorsqu’elle est vérifiée, par exemple DDP5.1 ou AAC2.0.
+- **Source vidéo** — recherche dans le nom, le dossier parent, le NFO associé et les métadonnées déclarées. Une source confirmée peut être mémorisée ou appliquée à une sélection. Les indices contradictoires sont signalés.
+- **Interface Windows** — le sélecteur de fichiers s’ouvre devant Veldra, et les boutons de renommage restent accessibles lorsque la fenêtre est réduite.

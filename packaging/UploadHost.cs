@@ -19,6 +19,27 @@ internal static class UploadHost
             Console.Error.WriteLine(stage);
     }
 
+    static string Decode(string value) { return Encoding.UTF8.GetString(Convert.FromBase64String(value)); }
+
+    static string PickPath(Form owner, string kind, string title, string start, string filters)
+    {
+        if (kind == "folder") {
+            using (var dialog = new FolderBrowserDialog { Description = title, SelectedPath = start, ShowNewFolderButton = true })
+                return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.SelectedPath : "";
+        }
+        if (kind != "open" && kind != "save") return "";
+        using (FileDialog dialog = kind == "save" ? (FileDialog)new SaveFileDialog() : new OpenFileDialog()) {
+            dialog.Title = title;
+            dialog.Filter = filters;
+            if (Directory.Exists(start)) dialog.InitialDirectory = start;
+            else if (!String.IsNullOrEmpty(start)) {
+                dialog.InitialDirectory = Path.GetDirectoryName(start);
+                dialog.FileName = Path.GetFileName(start);
+            }
+            return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.FileName : "";
+        }
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -164,7 +185,17 @@ internal static class UploadHost
                     form.FormClosed += (sender, e) => pump.Dispose();
                     pump.Tick += (sender, e) => {
                         string message;
-                        while (incoming.TryDequeue(out message)) core.PostWebMessageAsJson(message);
+                        while (incoming.TryDequeue(out message)) {
+                            if (message.StartsWith("dialog:")) {
+                                string result = "";
+                                try {
+                                    var parts = message.Split(':');
+                                    if (parts.Length == 6)
+                                        result = PickPath(form, parts[2], Decode(parts[3]), Decode(parts[4]), Decode(parts[5]));
+                                } catch (Exception) { result = ""; }
+                                Console.WriteLine("dialog-result:" + message.Split(':')[1] + ":" + Convert.ToBase64String(Encoding.UTF8.GetBytes(result)));
+                            } else core.PostWebMessageAsJson(message);
+                        }
                         if (inputEnded) {
                             closing = true;
                             form.Close();

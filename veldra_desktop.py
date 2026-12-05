@@ -54,7 +54,7 @@ import veldra_sftp as sftp  # noqa: E402
 from PySide6.QtCore import (  # noqa: E402
     QFile, QIODevice, QObject, QPoint, QRect, QTimer, QUrl, Qt, Signal, Slot,
 )
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, QEventLoop
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut  # noqa: E402
 from PySide6.QtWebChannel import QWebChannel, QWebChannelAbstractTransport  # noqa: E402
 from PySide6.QtWebEngineCore import (  # noqa: E402
@@ -644,14 +644,22 @@ class Backend(QObject):
     def places(self) -> str:
         return json.dumps([place.as_dict() for place in system.places()], ensure_ascii=False)
 
+    def _pick_path(self, kind: str, title: str, start: str = "", filters: str = "") -> str:
+        host = getattr(self.win, "webview2", None)
+        if host and not host.fallback:
+            return host.pick_path(kind, title, start or str(Path.home()), filters)
+        if kind == "folder":
+            return QFileDialog.getExistingDirectory(self.win, title, start or str(Path.home())) or ""
+        picker = QFileDialog.getSaveFileName if kind == "save" else QFileDialog.getOpenFileName
+        return picker(self.win, title, start or str(Path.home()), filters or "Tous les fichiers (*)")[0] or ""
+
     @Slot(str, str, result=str)
     def pickFolder(self, title: str, start: str) -> str:  # noqa: N802
-        return QFileDialog.getExistingDirectory(self.win, title, start or str(Path.home())) or ""
+        return self._pick_path("folder", title, start)
 
     @Slot(str, str, result=str)
     def pickFile(self, title: str, filters: str) -> str:  # noqa: N802
-        chosen, _ = QFileDialog.getOpenFileName(self.win, title, str(Path.home()), filters or "Tous les fichiers (*)")
-        return chosen or ""
+        return self._pick_path("open", title, filters=filters)
 
     @Slot(str)
     def openInSystem(self, path: str) -> None:  # noqa: N802
@@ -694,6 +702,130 @@ class Backend(QObject):
             self.toast("Une opération est déjà en cours : attendez sa fin.", "warn")
             return True
         return False
+
+    @Slot(str, str, result=bool)
+    def renameLocalMedia(self, start: str, tmdb_key: str) -> bool:  # noqa: N802
+        if self._busy() or sys.platform != "win32":
+            return False
+        import veldra_rename as renamer
+        folder = self._pick_path("folder", "Dossier des médias à renommer", start)
+        if not folder:
+            return False
+        root = Path(folder).resolve()
+        key = tmdb_key.strip()
+        if not key and self.prefs.get("remember_tmdb"):
+            key = prefs_store.load_secret("tmdb_key") or ""
+        if not key:
+            key = core.tmdb.load_key(base_dir())
+        self.rename_tmdb_key = key
+        self.emit("rename_event", event={"type":"tmdb_status","text":"TMDB : clé disponible" if key else "TMDB : aucune clé disponible"})
+        self.rename_root = root
+        self.rename_entries = {}
+        saved_sources = self.prefs.get("rename_sources", {})
+        saved_sources = dict(saved_sources) if isinstance(saved_sources, dict) else {}
+        self.rename_cancel = threading.Event()
+        self.rename_phase = "working"
+        self.tool_busy = "rename"
+        self._refresh()
+
+        def analyze() -> None:
+            try:
+                client = core.tmdb.TmdbClient(key, self.config.tmdb_language) if key else None
+                paths = sorted(p for p in root.iterdir() if p.suffix.lower() in renamer.VIDEO | renamer.BOOKS | renamer.COMICS | renamer.AUDIO)
+                for index, path in enumerate(paths):
+                    if self.rename_cancel.is_set():
+                        break
+                    try:
+                        before = renamer.snapshot(renamer.ordinary(path))
+                    except (ValueError, OSError):
+                        continue
+                    fields, note = renamer.describe(path, lambda p: outils.media_report(base_dir(), str(p)), client, saved_sources.get(renamer.source_identity(path, before), ""))
+                    item_id = str(index)
+                    self.rename_entries[item_id] = (path, before)
+                    self.queue.put(("rename_event", {"type": "row", "row": {"id": item_id, "original": path.name, "extension": path.suffix, "fields": fields, "proposed": renamer.propose(fields,path.suffix), "note": note}, "done": index + 1, "total": len(paths)}))
+                self.queue.put(("rename_event", {"type": "ready"}))
+            except Exception as exc:
+                self.queue.put(("rename_event", {"type": "error", "text": str(exc)}))
+
+        threading.Thread(target=analyze, daemon=True).start()
+        return True
+
+    @Slot(str, str, result=bool)
+    def renameRememberSource(self, item_id: str, source: str) -> bool:  # noqa: N802
+        if self.tool_busy != "rename" or self.rename_phase != "ready":
+            return False
+        import veldra_rename as renamer
+        if item_id not in self.rename_entries or not renamer.normalize_source(source):
+            return False
+        path, before = self.rename_entries[item_id]
+        try:
+            if path.suffix.lower() not in renamer.VIDEO or renamer.snapshot(renamer.ordinary(path)) != before:
+                return False
+            previous = self.prefs.get("rename_sources", {})
+            saved = dict(previous) if isinstance(previous, dict) else {}
+            key = renamer.source_identity(path, before)
+            saved.pop(key, None)
+            saved[key] = renamer.normalize_source(source)
+            self.prefs["rename_sources"] = dict(list(saved.items())[-5000:])
+            prefs_store.save_preferences(self.prefs)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    @Slot(str, str, str, str, result=bool)
+    def renameSearch(self, item_id: str, title: str, kind: str, key: str) -> bool:  # noqa: N802
+        if self.tool_busy != "rename" or self.rename_phase != "ready" or kind not in ("movie","tv"):
+            return False
+        if item_id not in self.rename_entries or not title.strip() or len(title)>255:
+            return False
+        import veldra_rename as renamer
+        key=key.strip() or self.rename_tmdb_key
+        if not key:
+            self.emit("rename_event", event={"type":"tmdb_results","id":item_id,"error":"Renseignez votre clé TMDB."})
+            return True
+        self.rename_tmdb_key=key
+        self.rename_phase="searching"
+
+        def search() -> None:
+            try:
+                client=core.tmdb.TmdbClient(key,self.config.tmdb_language)
+                results=renamer.tmdb_candidates(client,title.strip(),kind)
+                self.queue.put(("rename_event",{"type":"tmdb_results","id":item_id,"results":results}))
+            except core.tmdb.TmdbError as exc:
+                self.queue.put(("rename_event",{"type":"tmdb_results","id":item_id,"error":str(exc)}))
+
+        threading.Thread(target=search,daemon=True).start()
+        return True
+
+    @Slot(str, result=bool)
+    def renameReply(self, answer: str) -> bool:  # noqa: N802
+        if self.tool_busy != "rename" or self.rename_phase != "ready":
+            return False
+        import veldra_rename as renamer
+        try:
+            edits = json.loads(answer)
+        except ValueError:
+            return False
+        self.rename_phase = "applying"
+
+        def apply() -> None:
+            try:
+                count = renamer.apply_plan(self.rename_root, self.rename_entries, edits)
+                self.queue.put(("rename_event", {"type": "complete", "text": f"{count} fichier(s) renommé(s)."}))
+                self.queue.put(("rename_done", 0))
+            except (OSError, ValueError) as exc:
+                self.queue.put(("rename_event", {"type": "error", "text": str(exc)}))
+
+        threading.Thread(target=apply, daemon=True).start()
+        return True
+
+    @Slot()
+    def renameAbort(self) -> None:  # noqa: N802
+        if self.tool_busy == "rename" and self.rename_phase != "applying":
+            self.rename_cancel.set()
+            if self.rename_phase == "ready":
+                self.queue.put(("rename_done", 0))
+            self.rename_phase = "cancelled"
 
     @Slot()
     def seedboxConnectSaved(self) -> None:  # noqa: N802
@@ -757,8 +889,7 @@ class Backend(QObject):
 
     @Slot(str, str, result=str)
     def pickSave(self, title: str, suggested: str) -> str:  # noqa: N802
-        chosen, _ = QFileDialog.getSaveFileName(self.win, title, suggested or str(Path.home()), "NFO (*.nfo);;Tous les fichiers (*)")
-        return chosen or ""
+        return self._pick_path("save", title, suggested, "NFO (*.nfo);;Tous les fichiers (*)")
 
     @Slot(str)
     def clientSend(self, options_json: str) -> None:  # noqa: N802
@@ -1339,8 +1470,7 @@ class Backend(QObject):
             return json.dumps({"error": "Ce torrent ne fait plus partie de l’aperçu."})
         path = item.nfo
         if path is None:
-            chosen, _ = QFileDialog.getOpenFileName(self.win, "Ouvrir un rapport technique",
-                                                     "", "Rapports techniques (*.nfo *.txt)")
+            chosen = self._pick_path("open", "Ouvrir un rapport technique", filters="Rapports techniques (*.nfo *.txt)")
             if not chosen:
                 return "{}"
             path = Path(chosen)
@@ -1365,7 +1495,7 @@ class Backend(QObject):
 
     @Slot(str, result=str)
     def publishStart(self, drafts_json: str) -> str:  # noqa: N802
-        if not self.connected or self.publishing or self.scanning or self.upload_blocked:
+        if not self.connected or self.publishing or self.scanning or self.tool_busy or self.upload_blocked:
             return "La publication est indisponible pour le moment."
         if self.config.require_seed_verification and not self.seeding.enabled:
             return "Indiquez le dossier des données et activez leur vérification avant publication."
@@ -1479,7 +1609,7 @@ class Backend(QObject):
             self.emit("alert", title="Rien à exporter", message="Lancez d'abord une analyse.")
             return
         suggested = str(Path.home() / f"apercu-veldra-{datetime.now():%Y%m%d-%H%M%S}.csv")
-        chosen, _ = QFileDialog.getSaveFileName(self.win, "Exporter l'aperçu en CSV", suggested, "CSV (*.csv)")
+        chosen = self._pick_path("save", "Exporter l'aperçu en CSV", suggested, "CSV (*.csv)")
         if not chosen:
             return
         try:
@@ -1677,6 +1807,20 @@ class Backend(QObject):
     def _handle(self, kind: str, payload: Any) -> None:
         if kind == "info":
             self.log(str(payload))
+        elif kind == "rename_event":
+            if self.rename_phase == "cancelled":
+                if payload.get("type") in ("ready", "error", "tmdb_results"):
+                    self._handle("rename_done", 0)
+                return
+            if payload.get("type") in ("ready", "error", "tmdb_results"):
+                self.rename_phase = "ready"
+            self.emit("rename_event", event=payload)
+        elif kind == "rename_done":
+            self.rename_phase = "done"
+            self.emit("rename_event", event={"type": "done", "code": payload})
+            self.tool_busy = ""
+            self._refresh()
+            self.toast("Session de renommage terminée." if payload == 0 else "Le renommage a été interrompu.", "info" if payload == 0 else "warn")
         elif kind == "tracker_seed":
             warnings = 0
             for message in payload:
@@ -1933,8 +2077,36 @@ class WebView2Transport(QWebChannelAbstractTransport):
         if not self.closing:
             self.outgoing.put(json.dumps(message, ensure_ascii=True).encode("ascii") + b"\n")
 
+    def pick_path(self, kind: str, title: str, start: str, filters: str) -> str:
+        from base64 import b64encode
+        if getattr(self, "_dialog_loop", None) is not None or self.closing:
+            return ""
+        native_filters = []
+        for group in (filters or "Tous les fichiers (*)").split(";;"):
+            label, sep, patterns = group.rpartition("(")
+            native_filters.extend([label.strip() if sep else group, ";".join(patterns.rstrip(")").split()) if sep else "*.*"])
+        values = [title, start, "|".join(native_filters)]
+        self._dialog_loop = QEventLoop()
+        self._dialog_result = ""
+        self._dialog_id = getattr(self, "_dialog_id", 0) + 1
+        message = f"dialog:{self._dialog_id}:{kind}:" + ":".join(b64encode(value.encode("utf-8")).decode("ascii") for value in values)
+        self.outgoing.put(message.encode("ascii") + b"\n")
+        self._dialog_loop.exec()
+        self._dialog_loop = None
+        return self._dialog_result
+
     @Slot(bytes)
     def _receive(self, line: bytes) -> None:
+        if line.startswith(b"dialog-result:"):
+            from base64 import b64decode
+            _, identifier, value = line.split(b":", 2)
+            if getattr(self, "_dialog_loop", None) is not None and identifier == str(self._dialog_id).encode("ascii"):
+                try:
+                    self._dialog_result = b64decode(value, validate=True).decode("utf-8")
+                except (ValueError, UnicodeError):
+                    self._dialog_result = ""
+                self._dialog_loop.quit()
+            return
         if line == b"close":
             self.window.close()
             return
@@ -1956,6 +2128,8 @@ class WebView2Transport(QWebChannelAbstractTransport):
 
     @Slot()
     def _finished(self) -> None:
+        if getattr(self, "_dialog_loop", None) is not None:
+            self._dialog_loop.quit()
         if self.closing:
             QApplication.instance().quit()
             return

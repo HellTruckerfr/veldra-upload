@@ -1,11 +1,24 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$Dossier)
+param([Parameter(Mandatory=$true)][string]$Dossier, [switch]$Integrated)
+if ($Integrated) {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+    function Send-RenameEvent($event) {
+        [Console]::WriteLine('VELDRA_RENAME:' + (ConvertTo-Json -InputObject $event -Compress -Depth 5))
+    }
+    function Read-Host([string]$Prompt) {
+        Send-RenameEvent @{type='prompt'; text=$Prompt}
+        $reply = [Console]::ReadLine()
+        if ($null -eq $reply) { throw 'Session de renommage annulee.' }
+        return $reply
+    }
+}
 # Keep the dedicated console open when the uploader starts PowerShell with -File.
 $launchArguments = [Environment]::GetCommandLineArgs()
 $directConsole = $false
 for ($index = 1; $index -lt $launchArguments.Length - 1; $index++) {
-    if ($launchArguments[$index] -in @('-File', '-f')) {
+    if (!$Integrated -and $launchArguments[$index] -in @('-File', '-f')) {
         $directConsole = $launchArguments[$index + 1] -eq $PSCommandPath
         break
     }
@@ -21,7 +34,9 @@ if (-not (Test-Path -LiteralPath $ffprobe)) {
 }
 $root = Get-Item -LiteralPath $Dossier
 if (-not $root.PSIsContainer) { throw 'Le chemin selectionne doit etre un dossier.' }
-$extensions = @('.mkv','.mp4','.avi','.m4v','.mov','.ts','.webm','.m2ts')
+$videoExtensions = @('.mkv','.mp4','.avi','.m4v','.mov','.ts','.webm','.m2ts')
+$bookExtensions = @('.epub','.pdf','.mobi','.azw3','.cbz','.cbr','.mp3','.m4b','.flac','.aac','.m4a','.ogg')
+$extensions = $videoExtensions + $bookExtensions
 
 function Get-MatchValue([string]$s,[string]$pattern) {
     $m = [regex]::Match($s,$pattern,'IgnoreCase')
@@ -86,17 +101,16 @@ function Make-SafeTitle([string]$name) {
     return $name.Trim('.')
 }
 
-Write-Host "RENOMMAGE V7.2 - profils Actuel et G3MINI"
+Write-Host "RENOMMAGE VELDRA - films, series, livres, BD et livres audio"
 Write-Host "Dossier : $($root.FullName)"
 $validSources = @{ WEB='WEB'; WEBDL='WEB-DL'; WEBRIP='WEBRip'; BLURAY='BluRay'; HDTV='HDTV'; DVDRIP='DVDRip'; BDRIP='BDRip' }
 $defaultsInitialized = $false
-$defaultGroup = 'Sect0r'
+$defaultGroup = ''
 $defaultSource = 'WEB-DL'
-$profile = 'Actuel'
 $batchLanguageChoice = $null
 if (-not $ffprobe) { Write-Warning 'ffprobe.exe non trouve : aucune caracteristique technique manquante ne sera inventee.' }
-$files = @(Get-ChildItem -LiteralPath $root.FullName -File | Where-Object { $_.Extension.ToLowerInvariant() -in $extensions })
-if (-not $files.Count) { Write-Host 'Aucune video trouvee (ce script examine uniquement les fichiers du dossier choisi).'; return }
+$files = @(Get-ChildItem -LiteralPath $root.FullName -File | Where-Object { $_.Extension.ToLowerInvariant() -in $extensions -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+if (-not $files.Count) { Write-Host 'Aucun media pris en charge trouve (ce script examine uniquement les fichiers du dossier choisi).'; return }
 $plan = @()
 $batch = $files.Count -gt 1 -and (Read-Host 'L = lot homogene / Entree = fichier par fichier').Trim() -ieq 'L'
 $seriesResults = @{}
@@ -106,17 +120,43 @@ foreach ($file in $files) {
     $fileAction = if (!$batch) { (Read-Host 'I = Ignorer / Entree = Continuer').Trim() } else { '' }
     if ($fileAction -ieq 'I') { Write-Host 'Fichier ignore : aucune modification.' -ForegroundColor Yellow; continue }
     if ($fileAction) { Write-Warning 'Choix non reconnu : passage au fichier suivant.'; continue }
-    if (-not $defaultsInitialized) {
-        do {
-            $profileChoice = (Read-Host 'Format de nommage [Entree = Actuel / G = G3MINI]').Trim()
-        } until (-not $profileChoice -or $profileChoice -ieq 'G')
-        if ($profileChoice -ieq 'G') {
-            $profile = 'G3MINI'
-            $defaultSource = 'WEB'
+    if ($file.Extension.ToLowerInvariant() -in $bookExtensions) {
+        Write-Host 'Livre, BD ou livre audio : confirmez les informations bibliographiques.'
+        $kind = (Read-Host 'Type [L = livre, B = BD, A = livre audio ; Entree = ignorer]').Trim().ToUpperInvariant()
+        if ($kind -notin @('L','B','A')) { continue }
+        $ext = $file.Extension.ToLowerInvariant()
+        $formats = @{ L=@('.epub','.pdf','.mobi','.azw3'); B=@('.cbz','.cbr','.pdf'); A=@('.mp3','.m4b','.flac','.aac','.m4a','.ogg') }
+        if ($ext -notin $formats[$kind]) { Write-Warning 'Format incompatible avec le type choisi.'; continue }
+        $author = Make-SafeTitle (Read-Host 'Auteur ou auteurs')
+        $title = Make-SafeTitle (Read-Host "Titre de l'oeuvre")
+        if (!$author -or !$title) { Write-Warning 'Auteur et titre requis.'; continue }
+        $volume = ''
+        if ($kind -eq 'B') {
+            $volume = (Read-Host 'Tome (nombre), Integrale ou Entree').Trim()
+            if ($volume -match '^\d{1,3}$') { $volume = 'T{0:00}' -f [int]$volume }
+            elseif ($volume -ieq 'Integrale') { $volume = 'Integrale' }
+            elseif ($volume) { Write-Warning 'Tome invalide.'; continue }
         }
+        $year = (Read-Host 'Annee de cette edition (Entree = inconnue)').Trim()
+        if ($year -and $year -notmatch '^\d{4}$') { Write-Warning 'Annee invalide.'; continue }
+        $language = (Read-Host 'Langue (FRENCH, ENGLISH, MULTi, etc.)').Trim()
+        if ($language -notmatch '^[A-Za-z]{2,20}$') { Write-Warning 'Langue invalide.'; continue }
+        $language = $language.ToUpperInvariant() -replace '^MULTI$', 'MULTi'
+        $group = (Read-Host 'Groupe original si connu (Entree = aucun)').Trim()
+        if ($group -and $group -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') { Write-Warning 'Groupe invalide.'; continue }
+        $format = $ext.TrimStart('.').ToUpperInvariant()
+        $audio = if ($kind -eq 'A') { 'AUDIOBOOK' } else { '' }
+        $parts = @($author,$title,$volume,$year,$language,$audio,$format) | Where-Object { $_ }
+        $proposed = ($parts -join '.') + $(if ($group) { '-'+$group } else { '' }) + $file.Extension
+        if ($proposed -ine $file.Name) {
+            $plan += [pscustomobject]@{Original=$file;Name=$proposed;Path=(Join-Path $root.FullName $proposed)}
+        }
+        continue
+    }
+    if (-not $defaultsInitialized) {
         Write-Host "`nParametres pour les fichiers a renommer (demandes une seule fois)" -ForegroundColor Cyan
         Write-Host 'Le groupe choisi manuellement ne prouve pas une release officielle.'
-        $groupInput = (Read-Host 'Groupe par defaut [Sect0r] (Entree = garder)').Trim()
+        $groupInput = (Read-Host 'Groupe par defaut (Entree = aucun)').Trim()
         if ($groupInput) { $defaultGroup = $groupInput }
         if ($defaultGroup -and $defaultGroup -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') {
             throw 'Groupe par defaut invalide : lettres, chiffres, tiret et underscore uniquement.'
@@ -181,11 +221,6 @@ foreach ($file in $files) {
         }
         $number = $Matches[1]
     }
-    $seriesYear = $null
-    if ($profile -eq 'G3MINI' -and $isSeries) {
-        $seriesYear = Get-MatchValue $date '^((?:19|20)\d{2})-\d{2}-\d{2}$'
-        if (-not $seriesYear) { Write-Warning "Annee de debut de la serie manquante : $($file.Name)"; continue }
-    }
     $title = if ($isSeries) {$item.name} else {$item.title}
     $title = Make-SafeTitle $title
     if (-not $title) { continue }
@@ -193,24 +228,6 @@ foreach ($file in $files) {
     $language = Get-MatchValue $base '(?<![A-Za-z])((?:TRUEFRENCH|FRENCH|MULTi|VOSTFR|VFQ|VO))(?![A-Za-z])'
     if (-not $language -and $tech) { $language = $tech.Language }
     if ($language -ieq 'MULTI') { $language = 'MULTi' }
-    if ($profile -eq 'G3MINI') {
-        $variant = 'VFF|VFQ|VFB|VF2|VOF|VOQ|VOB'
-        $qualifiedLanguage = "(?:(?:MULTi|FRENCH)\.)?(?:$variant)"
-        $explicitLanguage = Get-MatchValue $base "(?<![A-Za-z0-9])($qualifiedLanguage|VOSTFR|VO)(?![A-Za-z0-9])"
-        $languageLabel = if ($explicitLanguage) { $explicitLanguage } elseif ($language) { "$language, a preciser" } else { 'non detectee' }
-        if ($batch -and $explicitLanguage) {
-            $languageEntry = $explicitLanguage
-        } else {
-            do {
-                $languageEntry = (Read-Host "Langue G3MINI [$languageLabel] (ex. VOF, VFF, MULTi.VFF ; - = ignorer)").Trim()
-                if (-not $languageEntry) { $languageEntry = $explicitLanguage }
-                $validLanguage = $languageEntry -eq '-' -or $languageEntry -match "^(?:$qualifiedLanguage|VOSTFR|VO)$"
-                if (!$validLanguage) { Write-Warning 'G3MINI demande la variante : saisissez par exemple MULTi.VFF si elle correspond au fichier.' }
-            } until ($validLanguage)
-        }
-        if ($languageEntry -eq '-') { continue }
-        $language = ($languageEntry.ToUpperInvariant() -replace '^MULTI\.', 'MULTi.')
-    } else {
         $variant = 'VFF|VFQ|VFB|VF2|VOF|VOQ|VOB'
         $tags = "(?:(?:MULTi|FRENCH)\.(?:$variant)|TRUEFRENCH|FRENCH|MULTi|VOSTFR|VO|$variant)"
         $explicitLanguage = Get-MatchValue $base "(?<![A-Za-z0-9])($tags)(?![A-Za-z0-9])"
@@ -229,7 +246,6 @@ foreach ($file in $files) {
         if ($languageEntry -eq '-') { $language = $null }
         elseif ($languageEntry) { $language = $languageEntry }
         if ($language) { $language = $language.ToUpperInvariant() -replace '^MULTI(?=\.|$)', 'MULTi' }
-    }
     $resolution = Get-MatchValue $base '(?<!\d)(480p|576p|720p|1080p|2160p)(?!\d)'
     if ($tech -and $tech.Resolution) { $resolution = $tech.Resolution }
     $source = Get-MatchValue $base '(?<![A-Za-z0-9])(Blu[ ._-]?Ray|WEB[ ._-]?DL|WEB[ ._-]?Rip|WEB|HDTV|DVDRip|BDRip)(?![A-Za-z0-9])'
@@ -237,7 +253,6 @@ foreach ($file in $files) {
         $source = ($source -replace '[ ._-]','').ToUpperInvariant()
         $source = switch ($source) { 'BLURAY' {'BluRay'} 'WEBDL' {'WEB-DL'} 'WEBRIP' {'WEBRip'} 'WEB' {'WEB'} 'HDTV' {'HDTV'} 'DVDRIP' {'DVDRip'} 'BDRIP' {'BDRip'} }
     }
-    if ($profile -eq 'G3MINI' -and $source -eq 'WEB-DL') { $source = 'WEB' }
     # A default source is only a user-proposed tag, not proof of the file's provenance.
     $suggestedSource = if ($source) { $source } else { $defaultSource }
     Write-Host "Source detectee dans le nom : $(if ($source) { $source } else { '(aucune)' })"
@@ -277,38 +292,32 @@ foreach ($file in $files) {
         Write-Warning "Groupe invalide pour $($file.Name), nom conserve."; continue
     }
     # Do not guess source/platform; group is explicitly accepted or entered by the user.
-    if ($profile -eq 'G3MINI') {
-        if ($source -eq 'WEB-DL') { $source = 'WEB' }
-        if (!$language -or !$resolution -or !$codec -or !$group) {
-            Write-Warning "G3MINI : langue, resolution, codec video et team requis. Nom conserve pour $($file.Name)."
-            continue
-        }
-
-        $audioTag = $null
-        if ($tech -and $tech.AudioTrackCount -gt 0 -and $tech.AudioTrackCount -eq $tech.AudioTags.Count) {
-            $distinctAudio = @($tech.AudioTags | Select-Object -Unique)
-            if ($distinctAudio.Count -eq 1) { $audioTag = $distinctAudio[0] }
-        }
-        if (!$audioTag) {
-            if ($tech -and $tech.AudioTags.Count) {
-                Write-Host "Audio detecte : $($tech.AudioTags -join ', ')"
-            }
-            $audioTag = (Read-Host 'Tag audio verifie (ex. DDP5.1, AAC2.0) / Entree = ignorer le fichier').Trim()
-            if ($audioTag -notmatch '^[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*$') {
-                Write-Warning "G3MINI : tag audio absent ou invalide. Nom conserve pour $($file.Name)."
-                continue
-            }
-        }
-        $parts = @($title,$seriesYear,$number,$language,$resolution,$source,$audioTag,$codec) | Where-Object { $_ }
-    } else {
-        $parts = @($title,$number,$language,$resolution,$platform,$source,$codec) | Where-Object { $_ }
-    }
+    $parts = @($title,$number,$language,$resolution,$platform,$source,$codec) | Where-Object { $_ }
     $proposed = ($parts -join '.') + $(if ($group) { '-'+$group } else { '' }) + $file.Extension
     if ($proposed -ieq $file.Name) { Write-Host 'Nom deja conforme : aucune modification.'; continue }
     if ($proposed -match '[\\/:*?"<>|]') { Write-Warning "Nom invalide : $proposed"; continue }
     $plan += [pscustomobject]@{Original=$file;Name=$proposed;Path=(Join-Path $root.FullName $proposed)}
 }
 if (-not $plan.Count) { Write-Host 'Aucun renommage suffisamment fiable propose.'; return }
+if ($Integrated) {
+    $rows = @($plan | ForEach-Object { @{ original=$_.Original.Name; proposed=$_.Name } })
+    Send-RenameEvent @{type='preview'; rows=$rows}
+    $reply = [Console]::ReadLine()
+    if ($null -eq $reply -or $reply -eq 'cancel') { return }
+    $edited = @($reply | ConvertFrom-Json)
+    if ($edited.Count -ne $plan.Count) { throw 'Apercu invalide.' }
+    for ($i=0; $i -lt $plan.Count; $i++) {
+        $name = [string]$edited[$i]
+        if (!$name -or $name.Length -gt 255 -or $name -match '[\\/:*?"<>|\x00-\x1f]' -or
+            $name.EndsWith('.') -or $name.EndsWith(' ') -or $name -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)' -or
+            [IO.Path]::GetExtension($name) -ine $plan[$i].Original.Extension) {
+            throw 'Nom cible invalide ou extension modifiee.'
+        }
+        $plan[$i].Name = $name
+        $plan[$i].Path = Join-Path $root.FullName $name
+    }
+    $plan = @($plan | Where-Object { $_.Name -ine $_.Original.Name })
+}
 $duplicate = @($plan | Group-Object -Property Name | Where-Object {$_.Count -gt 1})
 $conflicts = @($plan | Where-Object { Test-Path -LiteralPath $_.Path })
 if ($duplicate.Count -or $conflicts.Count) {
@@ -319,15 +328,21 @@ if ($duplicate.Count -or $conflicts.Count) {
 Write-Host "`n--- APERCU : AUCUN FICHIER ENCORE MODIFIE ---" -ForegroundColor Cyan
 foreach ($p in $plan) { Write-Host "$($p.Original.Name) -> $($p.Name)" }
 Write-Host "`nVerifie les noms proposes avant de confirmer."
-if ((Read-Host 'Tape oui pour appliquer, ou Entree pour annuler').Trim() -ine 'oui') { Write-Host 'Annule : aucun fichier modifie.'; return }
+if (!$Integrated -and (Read-Host 'Tape oui pour appliquer, ou Entree pour annuler').Trim() -ine 'oui') { Write-Host 'Annule : aucun fichier modifie.'; return }
+if ($Integrated) { Send-RenameEvent @{type='applying'} }
 foreach ($p in $plan) {
     if (Test-Path -LiteralPath $p.Path) { throw "Le nom cible existe maintenant : $($p.Path). Arret pour eviter un ecrasement." }
+    $current = Get-Item -LiteralPath $p.Original.FullName
+    if (($current.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $current.Length -ne $p.Original.Length -or $current.LastWriteTimeUtc -ne $p.Original.LastWriteTimeUtc) {
+        throw 'Le fichier source a change depuis la preparation.'
+    }
     Rename-Item -LiteralPath $p.Original.FullName -NewName $p.Name -ErrorAction Stop
 }
 Write-Host "Termine : $($plan.Count) fichier(s) renomme(s)."
 } catch {
     if (-not $directConsole) { throw }
     Write-Host "Renommage interrompu : $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
 } finally {
     if ($directConsole) { [void](Read-Host 'Appuyez sur Entree pour fermer la fenetre') }
 }

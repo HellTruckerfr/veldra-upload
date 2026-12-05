@@ -14,7 +14,7 @@ const runLocal = promisify(execFile);
 let probeExecutable;
 const formats = 'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf';
 const entries = [
-  'format=format_name,duration,bit_rate',
+  'format=format_name,duration,bit_rate', 'format_tags=source,source_type',
   'stream=index,codec_type,codec_name,profile,width,height,field_order,avg_frame_rate,bit_rate,pix_fmt,color_transfer,channels,channel_layout',
   'stream_tags',
   'stream_disposition=attached_pic,forced'
@@ -183,7 +183,9 @@ export async function inspectMedia(lot, release, index) {
   }
   const info = JSON.parse(stdout);
   const description = technicalDescription(info, name, release.name);
-  return { description, detected: detectMediaAttributes(info, declaredSource(name) ?? declaredSource(release.name),
+  return { description, sourceTags: Object.entries(info.format?.tags ?? {}).filter(([key]) => /^(source|source_type)$/i.test(key)).map(([,value]) => String(value).slice(0,256)), audioTracks: info.streams.filter(stream => stream.codec_type === 'audio').map(stream => ({
+    codec: stream.codec_name, channels: stream.channels, layout: stream.channel_layout
+  })), detected: detectMediaAttributes(info, declaredSource(name) ?? declaredSource(release.name),
     [name, release.name]),
     sourceHint: sourceHint(name) ?? sourceHint(release.name) };
 }
