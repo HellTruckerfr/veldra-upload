@@ -37,6 +37,10 @@ internal static class UploadHost
         using (var site = new WebView2 { Dock = DockStyle.Fill })
         using (var tools = new ToolStrip { Dock = DockStyle.Top, GripStyle = ToolStripGripStyle.Hidden })
         {
+            using (var icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+            {
+                form.Icon = icon == null ? null : (System.Drawing.Icon)icon.Clone();
+            }
             bool closing = false;
             var incoming = new ConcurrentQueue<string>();
             var bootstrap = new TaskCompletionSource<string>();

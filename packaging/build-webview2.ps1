@@ -19,7 +19,7 @@ foreach ($notice in 'LICENSE.txt', 'NOTICE.txt') {
 }
 Push-Location $output
 try {
-    & "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:exe /platform:x64 /out:UploadHost.exe /r:Microsoft.Web.WebView2.Core.dll /r:Microsoft.Web.WebView2.WinForms.dll (Join-Path $PSScriptRoot 'UploadHost.cs')
+    & "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:exe /platform:x64 /out:UploadHost.exe ("/win32icon:" + (Join-Path $root "veldra_ui/icone.ico")) /r:Microsoft.Web.WebView2.Core.dll /r:Microsoft.Web.WebView2.WinForms.dll (Join-Path $PSScriptRoot 'UploadHost.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Compilation de WebView2 impossible.' }
 } finally {
     Pop-Location
