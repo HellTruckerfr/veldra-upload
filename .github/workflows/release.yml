@@ -66,6 +66,16 @@ jobs:
       - name: Installer PyInstaller et Qt
         run: python -m pip install --upgrade pip pyinstaller==6.* -r requirements-bureau.txt -r requirements-sftp.txt
 
+      - name: Préparer WebView2 et Node.js pour Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/build-webview2.ps1
+          New-Item -ItemType Directory -Force preparation/runtime | Out-Null
+          $node = (Get-Command node.exe).Source
+          Copy-Item -LiteralPath $node -Destination preparation/runtime/node.exe
+          Copy-Item -LiteralPath (Join-Path (Split-Path $node) 'LICENSE') -Destination preparation/runtime/LICENSE-node.txt
+
       - name: Construire l'exécutable
         shell: bash
         run: |

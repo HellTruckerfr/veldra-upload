@@ -212,6 +212,23 @@ def features_from_mediainfo(path: Path, timeout: float = 30) -> list[str]:
     return unique
 
 
+def features_from_nfo(text: str) -> list[str]:
+    features = features_from_text(text)
+    languages: set[str] = set()
+    in_audio = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.fullmatch(r"(?:General|Video|Audio|Text|Menu)(?: #\d+)?", stripped, re.I):
+            in_audio = stripped.casefold().startswith("audio")
+        elif in_audio:
+            key, _, value = stripped.partition(":")
+            if key.strip().casefold() == "language" and value.strip():
+                languages.add(norm(value))
+    if len(languages) > 1 and "multi" not in features:
+        features.insert(0, "multi")
+    return features
+
+
 def main_video_file(paths: Iterable[tuple[Optional[Path], int]]) -> Optional[Path]:
     """Le plus gros fichier vidéo d'un torrent (celui que MediaInfo lira)."""
     best: Optional[tuple[int, Path]] = None

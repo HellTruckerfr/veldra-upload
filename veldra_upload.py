@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1317,6 +1317,7 @@ def resolve_category_id(
     title: str,
     catalog: Catalog,
     meta: Optional[TorrentMeta] = None,
+    *, origin_path: Optional[Path] = None,
 ) -> int:
     if cli_category:
         found = catalog.lookup(cli_category)
@@ -1361,7 +1362,7 @@ def resolve_category_id(
             return found
 
     if meta is not None:
-        directories = {_slug(part) for part in meta.path.parent.parts}
+        directories = {_slug(part) for part in (origin_path or meta.path).parent.parts}
         for names, slug in (({"tv-shows", "series", "animes", "anime"}, "series"),
                             ({"movies", "films"}, "films")):
             if directories & names:
@@ -1868,9 +1869,28 @@ def find_screenshots(config: Config, meta: TorrentMeta) -> list[Path]:
     return candidates[: max(0, int(config.max_screenshots))]
 
 
+def nfo_candidates(meta: TorrentMeta) -> list[tuple[str, ...]]:
+    """Cherche l’annexe du torrent, puis le rapport de sa vidéo principale."""
+    candidates = [(meta.path.with_suffix(".nfo").name,)]
+    videos = [(parts, size) for parts, size in meta.files
+              if parts and Path(parts[-1]).suffix.lower() in attrs.VIDEO_EXTENSIONS]
+    if videos:
+        parts, _ = max(videos, key=lambda member: member[1])
+        base = parts[:-1]
+        video = parts[-1]
+        candidates.extend((base + (video + ".MediaInfo.nfo",), base + (video + ".nfo",),
+                           base + (Path(video).stem + ".nfo",)))
+    return list(dict.fromkeys(candidates))
+
+
 def find_nfo(meta: TorrentMeta) -> Optional[Path]:
-    candidate = meta.path.with_suffix(".nfo")
-    return candidate if is_safe_sidecar(candidate, MAX_NFO_BYTES) else None
+    for parts in nfo_candidates(meta):
+        candidate = meta.path.parent.joinpath(*parts)
+        if any(parent.is_symlink() for parent in candidate.parents if parent != meta.path.parent and meta.path.parent in parent.parents):
+            continue
+        if is_safe_sidecar(candidate, MAX_NFO_BYTES):
+            return candidate
+    return None
 
 
 @dataclass
@@ -1896,6 +1916,7 @@ class PreviewItem:
     error: Optional[str] = None
     invalid_format: bool = False
     category_error: Optional[str] = None
+    origin_path: Optional[Path] = None
 
 
 def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
@@ -1915,7 +1936,7 @@ def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Op
             pass
     sources.append(("nom", attrs.features_from_text(f"{item.meta.name} {item.path.stem}")))
     if item.nfo is not None:
-        sources.append(("NFO", attrs.features_from_text(attrs.read_nfo_text(item.nfo))))
+        sources.append(("NFO", attrs.features_from_nfo(attrs.read_nfo_text(item.nfo))))
     return attrs.match_groups(category.groups, sources)
 
 
@@ -1928,13 +1949,14 @@ def build_preview(
     catalog: Catalog,
     *,
     pack_kind: Optional[str] = None,
+    origin_path: Optional[Path] = None,
 ) -> PreviewItem:
     """Analyse un .torrent et résout titre, catégorie, description et annexes.
 
     Ne fait aucune requête réseau : c'est la brique commune au dry-run, au
     mode hors-ligne, à l'envoi réel et à l'interface graphique.
     """
-    item = PreviewItem(path=torrent_path)
+    item = PreviewItem(path=torrent_path, origin_path=origin_path)
 
     try:
         item.meta = read_torrent(torrent_path)
@@ -2004,13 +2026,16 @@ def validate_preview_category(item, config, override, forced_category, catalog, 
     item.attribute_labels = []
     item.extra.pop("attributes", None)
 
-    detection = detect_attributes(config, item, catalog) if config.auto_attributes else None
     try:
-        item.category_id = resolve_category_id(config, override, forced_category, item.title, catalog, item.meta)
+        item.category_id = resolve_category_id(
+            config, override, forced_category, item.title, catalog, item.meta,
+            origin_path=item.origin_path,
+        )
         item.category_slug = catalog.slug_for(item.category_id)
         category = catalog.categories.get(item.category_id)
         if category is not None and not category.can_upload:
             raise ValueError(f"publication interdite dans la catégorie « {category.name} » pour ce compte")
+        detection = detect_attributes(config, item, catalog) if config.auto_attributes else None
         item.attribute_ids, item.attribute_labels = resolve_attributes(
             config, override, item.title, item.category_id, catalog, item.meta, auto=detection,
             pack_kind=pack_kind if item.meta and item.meta.multi_file and item.category_slug == "series" else None,

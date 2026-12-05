@@ -359,6 +359,23 @@ class SftpSession:
                     continue
                 target = copy(parts + (entry.filename,), 2 * 1024 * 1024)
                 staged.append(target)
+                if any(annex.filename.lower().endswith(".nfo") for annex in regular):
+                    from veldra_upload import MAX_NFO_BYTES, nfo_candidates, read_torrent
+
+                    try:
+                        candidates = nfo_candidates(read_torrent(target))
+                    except (OSError, ValueError):
+                        candidates = []
+                    for annex_path in candidates:
+                        if len(annex_path) != 1:
+                            continue
+                        name = annex_path[0]
+                        if name in copied:
+                            break
+                        if any(annex.filename == name and annex.st_size <= MAX_NFO_BYTES for annex in regular):
+                            copy(parts + (name,), MAX_NFO_BYTES)
+                            copied.add(name)
+                            break
                 stem = entry.filename[:-8]
                 image_pattern = re.compile(re.escape(stem) + r"(?:[-_. ]\(?\d{1,3}\)?)?\.(?:jpg|jpeg|png|gif|webp)", re.I)
                 for annex in regular:

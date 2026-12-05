@@ -54,8 +54,9 @@ import veldra_sftp as sftp  # noqa: E402
 from PySide6.QtCore import (  # noqa: E402
     QFile, QIODevice, QObject, QPoint, QRect, QTimer, QUrl, Qt, Signal, Slot,
 )
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut  # noqa: E402
-from PySide6.QtWebChannel import QWebChannel  # noqa: E402
+from PySide6.QtCore import QEvent
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut  # noqa: E402
+from PySide6.QtWebChannel import QWebChannel, QWebChannelAbstractTransport  # noqa: E402
 from PySide6.QtWebEngineCore import (  # noqa: E402
     QWebEngineHttpRequest, QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
 )
@@ -204,6 +205,8 @@ class Backend(QObject):
         self.site_open_tried = False
         # Outils avancés : seedbox, analyse annulable, client BitTorrent, NFO.
         self.seedbox = outils.Seedbox()
+        self.seedbox_connecting = False
+        self.directory_slots = threading.BoundedSemaphore(4)
         self.scan_cancel = threading.Event()
         self.stage: Optional[tempfile.TemporaryDirectory] = None
         self.tool_busy = ""
@@ -298,6 +301,9 @@ class Backend(QObject):
             p["launched_before"] = True
             self.save_prefs()
         self.win.ui_ready = True
+        if os.environ.get("VELDRA_UPLOAD_WEBVIEW2_SMOKE") == "1" and getattr(self.win, "webview2", None) and not self.win.webview2.fallback:
+            print("Interface WebView2 : OK", flush=True)
+            QTimer.singleShot(100, self.win.close)
         return json.dumps(state, ensure_ascii=False)
 
     def _category_choices(self) -> list[dict]:
@@ -608,12 +614,31 @@ class Backend(QObject):
 
     # --------------------------------------------------------------- fichiers
 
-    @Slot(str, result=str)
-    def listDir(self, path: str) -> str:  # noqa: N802
-        if outils.is_remote(path):
-            return json.dumps(self.seedbox.list_directory(path, bool(self.prefs.get("show_hidden"))), ensure_ascii=False)
-        return json.dumps(system.list_directory(path or str(Path.home()), bool(self.prefs.get("show_hidden"))),
-                          ensure_ascii=False)
+    @Slot(int, str)
+    def listDirectory(self, request_id: int, path: str) -> None:  # noqa: N802
+        if not self.directory_slots.acquire(blocking=False):
+            self.emit("directory_result", request_id=request_id, data=self._directory_error(path))
+            return
+        show_hidden = bool(self.prefs.get("show_hidden"))
+
+        def worker() -> None:
+            try:
+                if outils.is_remote(path):
+                    data = self.seedbox.list_directory(path, show_hidden)
+                else:
+                    data = system.list_directory(path or str(Path.home()), show_hidden)
+            except Exception:
+                data = self._directory_error(path)
+            finally:
+                self.directory_slots.release()
+            self.queue.put(("directory_result", (request_id, data)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _directory_error(path: str) -> dict:
+        return {"path": path, "entries": [], "crumbs": [], "parent": None,
+                "torrents": 0, "error": "Lecture du dossier indisponible. Réessayez."}
 
     @Slot(result=str)
     def places(self) -> str:
@@ -642,12 +667,16 @@ class Backend(QObject):
 
     def _seedbox_state(self) -> dict:
         saved = self.prefs.get("seedbox") if isinstance(self.prefs.get("seedbox"), dict) else {}
+        # La lecture SFTP peut garder le verrou réseau plusieurs secondes.
+        session = self.seedbox.session
+        connected = bool(session and session.transport.is_active())
         return {
-            "connected": self.seedbox.connected,
+            "connected": connected,
             "label": self.seedbox.label(),
-            "home": (outils.PREFIX + self.seedbox.session.home) if self.seedbox.connected and self.seedbox.session else "",
+            "home": (outils.PREFIX + session.home) if connected else "",
             "host": saved.get("host", ""), "port": int(saved.get("port") or 22), "user": saved.get("user", ""),
             "fingerprint": saved.get("fingerprint", ""), "remember": bool(saved.get("remember")),
+            "auto_connect": bool(saved.get("auto_connect", saved.get("remember"))),
             "has_password": bool(saved.get("remember")) and bool(prefs_store.load_secret("seedbox_password")),
         }
 
@@ -666,8 +695,19 @@ class Backend(QObject):
             return True
         return False
 
+    @Slot()
+    def seedboxConnectSaved(self) -> None:  # noqa: N802
+        saved = self._seedbox_state()
+        if self.win.self_test or saved["connected"] or not all(
+            saved[key] for key in ("auto_connect", "has_password", "host", "user", "fingerprint")
+        ):
+            return
+        self.seedboxConnect(json.dumps({**saved, "automatic": True}))
+
     @Slot(str)
     def seedboxConnect(self, options_json: str) -> None:  # noqa: N802
+        if self.seedbox_connecting:
+            return
         try:
             o = json.loads(options_json)
             port = int(o.get("port") or 22)
@@ -680,6 +720,11 @@ class Backend(QObject):
             password = prefs_store.load_secret("seedbox_password")
         values = {"host": str(o.get("host") or "").strip(), "port": port, "user": str(o.get("user") or "").strip(),
                   "fingerprint": str(o.get("fingerprint") or "").strip(), "remember": bool(o.get("remember"))}
+        values["auto_connect"] = values["remember"] and bool(o.get("auto_connect"))
+        values["automatic"] = bool(o.get("automatic"))
+        if values["automatic"] and (not password or not values["fingerprint"]):
+            return
+        self.seedbox_connecting = True
         self.emit("seedbox", state="connecting")
         threading.Thread(target=self._seedbox_worker, args=(values, password), daemon=True).start()
 
@@ -690,7 +735,7 @@ class Backend(QObject):
             self.queue.put(("seedbox_fingerprint", (values, exc.fingerprint)))
             return
         except (sftp.SftpError, OSError, ValueError) as exc:
-            self.queue.put(("seedbox_failed", str(exc)))
+            self.queue.put(("seedbox_failed", (str(exc), values["automatic"])))
             return
         self.queue.put(("seedbox_connected", (values, password)))
 
@@ -829,16 +874,12 @@ class Backend(QObject):
             self.emit("alert", title="Création sur la seedbox",
                       message="Le contenu et le dossier des .torrent doivent être sur la seedbox.")
             return
-        pack = self.seedbox.is_directory(source)
         profile = {}
         if method == "rutorrent":
             saved = self._client_state()
             if saved["type"] != "rutorrent" or not saved["has_password"]:
                 self.emit("alert", title="Créer avec ruTorrent",
                           message="Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».")
-                return
-            if not pack:
-                self.emit("alert", title="Créer avec ruTorrent", message="ruTorrent crée un torrent pour un dossier complet.")
                 return
             profile = {"type": "rutorrent", "address": saved["address"], "username": saved["username"],
                        "password": prefs_store.load_secret("client_password")}
@@ -847,19 +888,21 @@ class Backend(QObject):
         self._refresh()
         self.emit("create_started", count=1)
         threading.Thread(target=self._remote_create_worker,
-                         args=(method, source, destination, announce, pack, profile), daemon=True).start()
+                         args=(method, source, destination, announce, profile), daemon=True).start()
 
-    def _remote_create_worker(self, method: str, source: str, destination: str, announce: str, pack: bool,
+    def _remote_create_worker(self, method: str, source: str, destination: str, announce: str,
                               profile: dict) -> None:
         import posixpath
         name = posixpath.basename(source)
         made, errors = [], []
         try:
+            size = self.seedbox.creation_source_size(source)
+            pack = size is None
             if method == "rutorrent":
                 self.queue.put(("create_progress", (1, 1, name + " (calcul sur la seedbox par ruTorrent)", 0, 0)))
                 data = outils.create_with_rutorrent(
                     {**profile, "address": profile["address"]}, outils.client_folder(outils.PREFIX + source, profile),
-                    announce, lambda: None)
+                    announce, lambda: None, expected_size=size)
                 target = self.seedbox.save_torrent(destination, name, data)
             else:
                 last = [0.0]
@@ -1028,13 +1071,15 @@ class Backend(QObject):
                     relative = torrent_path.relative_to(folder)
                 except ValueError:
                     relative = torrent_path
+                origin_path = Path(self._display_path(torrent_path)) if remote_folder else None
                 item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog,
-                                          pack_kind=pack_kind)
+                                          pack_kind=pack_kind, origin_path=origin_path)
                 manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
                 if manual:
                     merged = dict(overrides)
                     merged[relative.as_posix()] = {**(core.find_override(relative, overrides) or {}), **manual}
-                    item = core.build_preview(self.config, torrent_path, relative, merged, None, self.catalog)
+                    item = core.build_preview(self.config, torrent_path, relative, merged, None, self.catalog,
+                                              pack_kind=pack_kind, origin_path=origin_path)
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
                 else:
@@ -1222,7 +1267,8 @@ class Backend(QObject):
                 base = {}
         merged = dict(base)
         merged[relative.as_posix()] = {**(core.find_override(relative, base) or {}), **override}
-        new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog)
+        new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog,
+                                 origin_path=item.origin_path)
         core.apply_site_tmdb(new, self.config)
         if item.seed_note and not new.error:
             new.seed_note = item.seed_note
@@ -1262,6 +1308,8 @@ class Backend(QObject):
         to_send = [i for i in candidates if self.items[i].meta.info_hash not in uploads]  # type: ignore[union-attr]
         return json.dumps({
             "to_send": len(to_send),
+            "drafts": [self._publish_draft(i) for i in to_send],
+            "description_max": core.DESCRIPTION_MAX_LENGTH,
             "already": len(already),
             "blocked": len(self.order) - len(candidates),
             "site": self.config.base_url,
@@ -1271,21 +1319,92 @@ class Backend(QObject):
             "minutes": round(len(to_send) * max(self.config.delay_seconds, 0) / 60),
         }, ensure_ascii=False)
 
-    @Slot()
-    def publishStart(self) -> None:  # noqa: N802
+    def _publish_draft(self, item_id: int) -> dict:
+        item = self.items[item_id]
+        suggested = core.suggest_veldra_title(item)[:255]
+        default = item.title
+        if item.meta and default in (item.meta.name, item.path.stem):
+            default = suggested or default
+        return {
+            "id": item_id, "file": item.path.name, "title": default, "suggested": suggested,
+            "description": item.description, "has_nfo": item.nfo is not None,
+        }
+
+    @Slot(int, result=str)
+    def publishTechnicalReport(self, item_id: int) -> str:  # noqa: N802
+        item = self.items.get(item_id)
+        if item is None or not self._sendable(item):
+            return json.dumps({"error": "Ce torrent ne fait plus partie de l’aperçu."})
+        path = item.nfo
+        if path is None:
+            chosen, _ = QFileDialog.getOpenFileName(self.win, "Ouvrir un rapport technique",
+                                                     "", "Rapports techniques (*.nfo *.txt)")
+            if not chosen:
+                return "{}"
+            path = Path(chosen)
+        try:
+            data = core.read_regular_file(path, core.MAX_NFO_BYTES)
+            try:
+                report = data.decode("utf-8-sig").strip()
+            except UnicodeDecodeError:
+                report = data.decode("cp437").strip()
+        except (OSError, ValueError):
+            return json.dumps({"error": "Impossible de lire ce rapport technique."})
+        if not report:
+            return json.dumps({"error": "Le rapport technique est vide."})
+        source = next((label.removeprefix("Source : ") for label in item.attribute_labels
+                       if label.startswith("Source : ")), "")
+        source = re.sub(r" \(auto[^)]*\)$", "", source)
+        if source:
+            report = re.sub(r"(?m)^(Source[ \t]*:[ \t]*)à renseigner[ \t]*(?=\r?$)",
+                            lambda match: match[1] + source, report)
+        return json.dumps({"report": report, "intro": item.extra.get("_fallback_description", "")},
+                          ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def publishStart(self, drafts_json: str) -> str:  # noqa: N802
         if not self.connected or self.publishing or self.scanning or self.upload_blocked:
-            return
+            return "La publication est indisponible pour le moment."
         try:
             state = core.load_state(self.state_path)
         except SystemExit as exc:
-            self.emit("alert", title="État de reprise illisible", message=str(exc))
-            return
+            return f"État de reprise illisible : {exc}"
         uploads = state["uploads"]
         to_send = [i for i in self.order if self._sendable(self.items[i])
                    and self.items[i].meta.info_hash not in uploads]  # type: ignore[union-attr]
         if not to_send:
-            self.emit("alert", title="Rien à publier", message="Aucun fichier valide à publier.")
-            return
+            return "Aucun fichier valide à publier."
+        try:
+            drafts = json.loads(drafts_json)
+        except ValueError:
+            return "Aperçu de publication invalide."
+        if not isinstance(drafts, dict) or set(drafts) != {str(i) for i in to_send}:
+            return "La liste des torrents a changé. Fermez cet aperçu et ouvrez-le à nouveau."
+        validated = {}
+        for i in to_send:
+            draft = drafts[str(i)]
+            if not isinstance(draft, dict):
+                return "Aperçu de publication invalide."
+            title = draft.get("title")
+            description = draft.get("description")
+            item = self.items[i]
+            if not isinstance(title, str) or not 1 <= len(title.strip()) <= 255 or any(ord(char) < 32 for char in title):
+                return f"Titre invalide pour {item.path.name}. Saisissez entre 1 et 255 caractères sur une ligne."
+            if not isinstance(description, str):
+                return "Description invalide."
+            description = description.strip()
+            if description != item.description.strip() and (
+                (description and not core.DESCRIPTION_MIN_LENGTH <= len(description) <= core.DESCRIPTION_MAX_LENGTH)
+                or (not description and not item.extra.get("tmdb_lookup"))
+            ):
+                return f"Description invalide pour {item.path.name}. Vérifiez sa longueur."
+            validated[i] = (title.strip(), description)
+        for i, (title, description) in validated.items():
+            item = self.items[i]
+            if title != item.title or description != item.description:
+                item.title = title
+                item.description = description
+                self.emit("row_updated", row=self._row(i))
         report_path = base_dir() / f"upload-report-{datetime.now():%Y%m%d-%H%M%S}.csv"
         self.publishing = True
         self.stop_requested.clear()
@@ -1293,6 +1412,7 @@ class Backend(QObject):
         self.log(f"Publication de {len(to_send)} fichier(s)… rapport : {report_path}")
         self.emit("publish_started", total=len(to_send))
         threading.Thread(target=self._publish_worker, args=(to_send, state, report_path), daemon=True).start()
+        return ""
 
     @Slot()
     def publishStop(self) -> None:  # noqa: N802
@@ -1565,16 +1685,23 @@ class Backend(QObject):
         elif kind == "log":
             message, level = payload
             self.log(message, level)
+        elif kind == "directory_result":
+            request_id, data = payload
+            self.emit("directory_result", request_id=request_id, data=data)
         elif kind == "seedbox_fingerprint":
+            self.seedbox_connecting = False
             values, fingerprint = payload
             self.emit("seedbox", state="fingerprint", fingerprint=fingerprint, values=values)
         elif kind == "seedbox_failed":
-            self.log(f"Seedbox : {payload}", "error")
-            self.emit("seedbox", state="error", message=str(payload))
+            self.seedbox_connecting = False
+            message, automatic = payload
+            self.log(f"Seedbox : {message}", "error")
+            self.emit("seedbox", state="error", message=message, automatic=automatic)
         elif kind == "seedbox_connected":
+            self.seedbox_connecting = False
             values, password = payload
             remember = bool(values.get("remember"))
-            self.prefs["seedbox"] = {k: values[k] for k in ("host", "port", "user", "fingerprint")} | {"remember": remember}
+            self.prefs["seedbox"] = {k: values[k] for k in ("host", "port", "user", "fingerprint")} | {"remember": remember, "auto_connect": values["auto_connect"]}
             try:
                 if remember and password:
                     prefs_store.store_secret("seedbox_password", password)
@@ -1584,7 +1711,7 @@ class Backend(QObject):
                 self.log(f"Mot de passe de la seedbox non mémorisé : {exc.__class__.__name__}", "warn")
             self.save_prefs()
             self.log(f"Seedbox connectée : {self.seedbox.label()}.", "ok")
-            self.emit("seedbox", state="connected", seedbox=self._seedbox_state())
+            self.emit("seedbox", state="connected", seedbox=self._seedbox_state(), automatic=values["automatic"])
         elif kind == "tool_progress":
             tool, index, total, name = payload
             self.emit("tool_progress", tool=tool, index=index, total=total, name=name)
@@ -1711,6 +1838,120 @@ class Backend(QObject):
 # ---------------------------------------------------------------------------
 
 
+class WebView2Transport(QWebChannelAbstractTransport):
+    def __init__(self, window, executable: str) -> None:
+        super().__init__(window)
+        self.window = window
+        self.executable = executable
+        self.process = None
+        self.outgoing = queue.Queue()
+        self.closing = False
+        self.fallback = False
+
+        self.received.connect(self._receive)
+        self.exited.connect(self._finished)
+
+    received = Signal(bytes)
+    exited = Signal()
+
+    def start(self) -> None:
+        from base64 import b64encode
+        import subprocess
+
+        resource = QFile(":/qtwebchannel/qwebchannel.js")
+        if not resource.open(QIODevice.OpenModeFlag.ReadOnly):
+            self._finished()
+            return
+        script = bytes(resource.readAll())
+        resource.close()
+        script += b"""
+        const transport = {
+            send: message => chrome.webview.postMessage(JSON.parse(message))
+        };
+        chrome.webview.addEventListener("message", event => {
+            if (transport.onmessage) transport.onmessage({data: event.data});
+        });
+        window.qt = {webChannelTransport: transport};
+        document.addEventListener("DOMContentLoaded", () => {
+            document.documentElement.classList.add("native-webview");
+        });
+        """
+        try:
+            self.process = subprocess.Popen(
+                [self.executable, str(ui_dir())],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except OSError:
+            self._finished()
+            return
+
+        self.outgoing.put(b64encode(script) + b"\n")
+        threading.Thread(target=self._write, daemon=True).start()
+        threading.Thread(target=self._read, daemon=True).start()
+        QTimer.singleShot(20000, self._check_startup)
+
+    def _write(self) -> None:
+        with self.process.stdin as pipe:
+            try:
+                while (payload := self.outgoing.get()) is not None:
+                    pipe.write(payload)
+                    pipe.flush()
+            except OSError:
+                pass
+
+    def _read(self) -> None:
+        with self.process.stdout as pipe:
+            for line in pipe:
+                self.received.emit(line.rstrip())
+        self.process.wait()
+        self.exited.emit()
+
+    def _check_startup(self) -> None:
+        if not self.closing and not self.window.ui_ready:
+            self.process.kill()
+
+    def sendMessage(self, message: dict) -> None:  # noqa: N802
+        if not self.closing:
+            self.outgoing.put(json.dumps(message, ensure_ascii=True).encode("ascii") + b"\n")
+
+    @Slot(bytes)
+    def _receive(self, line: bytes) -> None:
+        if line == b"close":
+            self.window.close()
+            return
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return
+        if isinstance(message, dict):
+            self.messageReceived.emit(message, self)
+
+    def shutdown(self) -> None:
+        self.closing = True
+        self.outgoing.put(None)
+        QTimer.singleShot(2000, self._terminate)
+
+    def _terminate(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+
+    @Slot()
+    def _finished(self) -> None:
+        if self.closing:
+            QApplication.instance().quit()
+            return
+        if self.fallback:
+            return
+        self.outgoing.put(None)
+        self.fallback = True
+        self.window.channel.disconnectFrom(self)
+        self.window.shell.page().setWebChannel(self.window.channel)
+        self.window.setWindowTitle(APP_TITLE + " — moteur classique (WebView2 indisponible)")
+        self.window.shell.load(QUrl.fromLocalFile(str(ui_dir() / "index.html")))
+        self.window.show()
+
+
 class DesktopWindow(QMainWindow):
     def __init__(self, self_test: bool = False) -> None:
         super().__init__()
@@ -1741,11 +1982,16 @@ class DesktopWindow(QMainWindow):
         settings = self.shell.settings()
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
-        self.channel = QWebChannel(self.shell.page())
+        self.channel = QWebChannel(self)
         self.channel.registerObject("backend", self.backend)
-        self.shell.page().setWebChannel(self.channel)
         self._inject_webchannel(self.shell.page())
-        self.shell.load(home)
+        host = os.environ.get("VELDRA_UPLOAD_WEBVIEW2_HOST")
+        self.webview2 = WebView2Transport(self, host) if host else None
+        if self.webview2:
+            self.channel.connectTo(self.webview2)
+        else:
+            self.shell.page().setWebChannel(self.channel)
+            self.shell.load(home)
 
         # Site : second profil privé, sans pont vers Python.
         self.site_profile = QWebEngineProfile(self)
@@ -1895,6 +2141,8 @@ class DesktopWindow(QMainWindow):
         self.site.setPage(None)
         self.shell.setPage(None)
         super().closeEvent(event)
+        if event.isAccepted() and self.webview2 and not self.webview2.fallback:
+            self.webview2.shutdown()
 
     @Slot()
     def force_close(self) -> None:
@@ -1974,6 +2222,11 @@ def launch_desktop(initial_dir: Optional[Path] = None, visibility: Optional[str]
     # Chromium : pas de bac à sable GPU capricieux sur les vieux pilotes, et
     # une échelle correcte sur les écrans haute densité.
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-logging")
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        webview_host = Path(sys._MEIPASS) / "webview2" / "UploadHost.exe"
+        if webview_host.is_file():
+            os.environ.setdefault("VELDRA_UPLOAD_WEBVIEW2_HOST", str(webview_host))
+            os.environ.setdefault("VELDRA_UPLOAD_WEBVIEW2_SITE", "1")
     QApplication.setApplicationName(APP_TITLE)
     QApplication.setOrganizationName("Veldra")
     app = QApplication.instance() or QApplication(sys.argv)
@@ -1985,7 +2238,10 @@ def launch_desktop(initial_dir: Optional[Path] = None, visibility: Optional[str]
         window.backend.prefs["visibility"] = visibility
     prefs = window.backend.prefs
     first_run = not prefs.get("launched_before")
-    _place_first_window(window, bool(prefs.get("fullscreen_on_start")) and not first_run)
+    if window.webview2:
+        window.webview2.start()
+    else:
+        _place_first_window(window, bool(prefs.get("fullscreen_on_start")) and not first_run)
     return app.exec()
 
 

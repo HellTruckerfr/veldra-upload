@@ -359,6 +359,10 @@ select.input option { background: var(--panel-solid); }
 .files__cols span:not(:first-child), .f__size, .f__date { text-align: right; }
 .files__list { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 6px 10px 10px; list-style: none; outline: 0; }
 .f { padding: 6px 12px; border-radius: var(--radius-s); cursor: default; font-size: 13.5px; }
+.files__list > .f {
+    box-sizing: border-box;
+    height: 31px;
+}
 .f:hover { background: rgb(var(--ink) / 4%); }
 .f.is-sel { background: rgb(79 124 255 / 18%); }
 .f__name { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -533,6 +537,10 @@ select.input option { background: var(--panel-solid); }
 .rpick__bar { display: flex; align-items: center; gap: 8px; }
 .rpick__path { flex: 1; min-width: 0; padding: 6px 12px; border-radius: 99px; background: rgb(var(--ink) / 5%); font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rpick__list { height: min(300px, 45vh); overflow: auto; margin: 0; padding: 4px; list-style: none; border: 1px solid var(--line); border-radius: var(--radius-m); background: rgb(var(--deep) / 45%); }
+/* Confiner le rendu aux panneaux qui défilent. */
+.rows, .sheet__body, .files__places, .files__list, .journal ol, .rpick__list {
+    contain: paint;
+}
 .rpick__list .f { display: flex; gap: 9px; }
 .rpick__list .f span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rpick__list .f small { color: var(--faint); }
@@ -549,3 +557,8 @@ select.input option { background: var(--panel-solid); }
 :root[data-theme="light"] .btn:hover { border-color: #b8c3d6; background: #e8edf6; }
 :root[data-theme="light"] .chip:hover { border-color: #b8c3d6; }
 :root[data-theme="light"] .f--image .f__name svg { color: #c27c00; }
+.native-webview { --titlebar: 0px; }
+.native-webview :is(.titlebar, .edges, .wallpaper, .login .browser__view, .sitewin .browser__view) { display: none; }
+.native-webview .login { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+.native-webview :is(.screen, .sitewin) { animation: none; }
+.native-webview :is(.login__card, .app, .files, .taskbar, .sitewin, .scrim) { backdrop-filter: none; }

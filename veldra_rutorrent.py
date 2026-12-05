@@ -1,5 +1,7 @@
 """Création de torrents via le module Create de ruTorrent."""
 
+from __future__ import annotations
+
 import base64
 import json
 import posixpath
@@ -14,7 +16,7 @@ from pathlib import Path
 import veldra_upload as core
 
 
-def create_pack(profile, source: str, announce: str, progress) -> bytes:
+def create_pack(profile, source: str, announce: str, progress, *, expected_size: int | None = None) -> bytes:
     address = urllib.parse.urlsplit(profile.get("address", "").strip())
     tracker = urllib.parse.urlsplit(announce)
     if (profile.get("type") != "rutorrent" or address.scheme != "https"
@@ -25,7 +27,7 @@ def create_pack(profile, source: str, announce: str, progress) -> bytes:
             or tracker.fragment or any(ord(char) < 32 for char in announce)):
         raise ValueError("L’URL d’annonce du tracker est invalide.")
     if not source.startswith("/") or any(ord(char) < 32 for char in source):
-        raise ValueError("Le dossier doit être un chemin absolu vu par ruTorrent.")
+        raise ValueError("Le fichier ou le dossier doit avoir un chemin absolu vu par ruTorrent.")
     base = address.geturl().rstrip("/")
     origin = f"{address.scheme}://{address.netloc}"
     credentials = f"{profile.get('username', '')}:{profile.get('password', '')}"
@@ -56,7 +58,7 @@ def create_pack(profile, source: str, announce: str, progress) -> bytes:
     ))
     task_id = str(task.get("no", "")) if isinstance(task, dict) else ""
     if not re.fullmatch(r"[a-fA-F0-9]{10,40}\.[0-9]{1,16}|[0-9]{1,30}", task_id):
-        raise ValueError("ruTorrent n’a pas confirmé le lancement. Vérifiez le dossier vu par ruTorrent.")
+        raise ValueError("ruTorrent n’a pas confirmé le lancement. Vérifiez le chemin vu par ruTorrent.")
     progress()
     deadline = time.monotonic() + 7200
     status = task.get("status")
@@ -73,7 +75,9 @@ def create_pack(profile, source: str, announce: str, progress) -> bytes:
         path = Path(directory) / "result.torrent"
         path.write_bytes(data)
         meta = core.read_torrent(path)
-    if (not meta.private or not meta.multi_file or meta.root_name != posixpath.basename(source.rstrip("/"))
-            or meta.announce_urls != [announce]):
-        raise ValueError("Le torrent reçu ne correspond pas au dossier et au tracker demandés.")
+    expected_name = posixpath.basename(source.rstrip("/"))
+    expected_pack = expected_size is None
+    if (not meta.private or meta.multi_file != expected_pack or meta.root_name != expected_name
+            or meta.announce_urls != [announce] or (not expected_pack and meta.size != expected_size)):
+        raise ValueError("Le torrent reçu ne correspond pas au contenu et au tracker demandés.")
     return data

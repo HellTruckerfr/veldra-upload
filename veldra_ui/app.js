@@ -67,7 +67,7 @@ function start() {
     modeLine();
     document.documentElement.style.setProperty("--left", `${Math.round((S.split || 0.46) * 100)}%`);
     tickClock();
-    setInterval(tickClock, 15_000);
+
     wireWindow();
     wireLogin();
     wireDesk();
@@ -93,6 +93,7 @@ function start() {
     };
     setTimeout(finish, minBoot);
     $("#boot").addEventListener("click", () => { if (performance.now() > 900) endBoot(); });
+    if (S.seedbox?.auto_connect && S.seedbox.has_password) send("seedboxConnectSaved");
     if (S.check_updates) setTimeout(() => send("checkUpdate", false), 4000);
 }
 
@@ -174,7 +175,7 @@ function refreshChip() {
  * place du cadre « navigateur » visible, et on la cache dès qu'une fenêtre
  * de dialogue s'ouvre (elle la recouvrirait). */
 function syncSite() {
-    if (!B) return;
+    if (!B || document.documentElement.classList.contains("native-webview")) return;
     let viewport = null;
     if (ui.bootDone && ui.modalDepth === 0) {
         if (ui.siteWindow) viewport = $("#sitewin [data-viewport]");
@@ -566,12 +567,76 @@ async function publish() {
         p.tmdb_site ? `Fiches TMDB cherchées par le site : un peu plus long.` : "",
         `Durée estimée : ${p.minutes || "moins d'une"} minute(s).`,
     ].filter(Boolean);
-    modal({
+    const m = modal({
+        wide: true,
         title: `Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""} ?`,
         body: `<p>Sur <strong>${esc(hostOf(p.site))}</strong>${p.username ? `, avec le compte <strong>${esc(p.username)}</strong>` : ""}.</p>
             <ul class="facts">${facts.map((f) => `<li>${esc(f)}</li>`).join("")}
-            ${p.seed_checked ? "" : `<li class="warn">Seed non vérifié : indiquez le dossier des données dans « Réglages de l'analyse » pour écarter ce que vous ne partagez pas.</li>`}</ul>`,
-        actions: [["Annuler", () => send("publishStop")], [`Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""}`, () => { send("publishStart"); }, "primary"]],
+            ${p.seed_checked ? "" : `<li class="warn">Seed non vérifié. Le dossier des données se sélectionne dans les réglages de l’analyse.</li>`}</ul>
+            ${p.drafts.map((draft) => `
+                <div class="field">
+                    <label class="field__label" for="publish-title-${draft.id}">Titre sur Veldra · ${esc(draft.file)}</label>
+                    <div class="inline-pick">
+                        <input class="input" id="publish-title-${draft.id}" data-title-id="${draft.id}" value="${esc(draft.title)}" maxlength="255" spellcheck="false">
+                        ${draft.suggested ? `<button type="button" class="btn btn--ghost btn--sm" data-suggest-id="${draft.id}">Proposer le titre Veldra</button>` : ""}
+                    </div>
+                    <label class="field__label" for="publish-desc-${draft.id}">Description sur Veldra</label>
+                    <textarea class="input" id="publish-desc-${draft.id}" rows="5" maxlength="${p.description_max}" placeholder="Description complétée par le site si TMDB est activé">${esc(draft.description)}</textarea>
+                    <button type="button" class="btn btn--ghost btn--sm" data-report-id="${draft.id}">${draft.has_nfo ? "Insérer le NFO et les données techniques" : "Ajouter un rapport technique…"}</button>
+                </div>`).join("")}
+            <p class="form-error" id="publish-error" hidden></p>`,
+        actions: [["Annuler"], [`Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""}`, async () => {
+            const button = $(".btn--primary", m);
+            button.disabled = true;
+            const drafts = Object.fromEntries($$("[data-title-id]", m).map((input) => {
+                const id = input.dataset.titleId;
+                return [id, { title: input.value, description: $(`#publish-desc-${id}`, m).value }];
+            }));
+            const error = await call("publishStart", JSON.stringify(drafts));
+            if (!error) return true;
+            const box = $("#publish-error", m);
+            box.textContent = error;
+            box.hidden = false;
+            button.disabled = false;
+            return false;
+        }, "primary"]],
+    });
+    $$("[data-suggest-id]", m).forEach((button) => {
+        button.onclick = () => {
+            const draft = p.drafts.find((entry) => String(entry.id) === button.dataset.suggestId);
+            const input = $(`#publish-title-${draft.id}`, m);
+            input.value = draft.suggested;
+            input.focus();
+        };
+    });
+    $$("[data-report-id]", m).forEach((button) => {
+        button.onclick = async () => {
+            const id = Number(button.dataset.reportId);
+            const box = $("#publish-error", m);
+            const submit = $(".btn--primary", m);
+            button.disabled = submit.disabled = true;
+            box.hidden = true;
+            try {
+                const result = parse(await call("publishTechnicalReport", id));
+                if (result.error) { box.textContent = result.error; box.hidden = false; return; }
+                if (!result.report || !m.isConnected) return;
+                const editor = $(`#publish-desc-${id}`, m);
+                const heading = "## Données techniques";
+                const block = result.report.startsWith(heading) ? result.report : heading + "\n" + result.report;
+                let description = editor.value.trim() || result.intro;
+                if (description.includes(block)) return;
+                description = [description, block].filter(Boolean).join("\n\n");
+                if (description.length > p.description_max) {
+                    box.textContent = "Le rapport dépasse la longueur maximale de la description.";
+                    box.hidden = false;
+                    return;
+                }
+                editor.value = description;
+                editor.focus();
+            } finally {
+                button.disabled = submit.disabled = false;
+            }
+        };
     });
 }
 
@@ -666,7 +731,7 @@ function createModal({ source = "", each = false }) {
     const helps = {
         local: "Les fichiers sont lus sur cet ordinateur.",
         seedbox: sb.connected ? `Le .torrent est calculé en lisant les fichiers sur ${sb.label} : rien n'est téléchargé.` : "Connectez d'abord la seedbox (explorateur, à droite).",
-        rutorrent: ru ? "ruTorrent calcule le .torrent sur la seedbox (dossier complet d'une saison ou d'une intégrale)." : "Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».",
+        rutorrent: ru ? "ruTorrent calcule le .torrent sur la Seedbox pour un fichier ou un dossier." : "Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».",
     };
     const sync = () => {
         $$("#c-method button", m).forEach((b) => b.classList.toggle("is-on", b.dataset.m === method));
@@ -674,7 +739,6 @@ function createModal({ source = "", each = false }) {
         const local = method === "local";
         $("#c-each-row", m).hidden = !local;
         $("#c-private-row", m).hidden = !local;
-        $("#c-file", m).hidden = method === "rutorrent";
         $("#c-announce-row", m).hidden = local || ui.connected;
         $("#c-announce-note", m).hidden = !local && !ui.connected;
         if (!local && !isRemote($("#c-src", m).value)) $("#c-src", m).value = "";
@@ -743,6 +807,7 @@ function seedboxModal() {
         <label class="field"><span class="field__label">Empreinte du serveur (SHA256)</span><input class="input mono" id="s-fp" value="${esc(sb.fingerprint || "")}" placeholder="Remplie à la première connexion, après votre confirmation" spellcheck="false">
             <span class="field__help">Elle garantit que vous parlez bien à votre seedbox. Comparez-la avec celle donnée par votre hébergeur.</span></label>
         <label class="check"><input type="checkbox" id="s-remember"${sb.remember ? " checked" : ""}><span>Mémoriser cette connexion <em>${esc(S.storage)}</em></span></label>
+        <label class="check"><input type="checkbox" id="s-auto"${sb.auto_connect ? " checked" : ""}${sb.remember ? "" : " disabled"}><span>Connecter la Seedbox au démarrage</span></label>
         <p class="form-error" id="s-error" hidden></p>`,
         actions: [
             ...(sb.host ? [["Oublier", () => { send("seedboxForget"); }, "ghost left"]] : []),
@@ -751,6 +816,9 @@ function seedboxModal() {
         ],
     });
     m.dataset.kind = "seedbox";
+    $("#s-remember", m).addEventListener("change", (event) => {
+        $("#s-auto", m).disabled = !event.target.checked;
+    });
     const connect = (fingerprint) => {
         $("#s-error", m).hidden = true;
         const btn = $(".btn--primary", m);
@@ -758,7 +826,7 @@ function seedboxModal() {
         btn.innerHTML = `<span class="spinner"></span>Connexion…`;
         send("seedboxConnect", JSON.stringify({
             host: $("#s-host", m).value.trim(), port: Number($("#s-port", m).value) || 22, user: $("#s-user", m).value.trim(),
-            password: $("#s-pass", m).value, fingerprint: fingerprint ?? $("#s-fp", m).value.trim(), remember: $("#s-remember", m).checked,
+            password: $("#s-pass", m).value, fingerprint: fingerprint ?? $("#s-fp", m).value.trim(), remember: $("#s-remember", m).checked, auto_connect: $("#s-auto", m).checked,
         }));
     };
     m._connect = connect;
@@ -778,12 +846,14 @@ function seedboxEvent(e) {
         });
     } else if (e.state === "error") {
         reset();
-        if (m) { const box = $("#s-error", m); box.textContent = e.message; box.hidden = false; } else alertModal("Seedbox", e.message);
+        if (m) { const box = $("#s-error", m); box.textContent = e.message; box.hidden = false; }
+        else if (e.automatic) toast(`Connexion automatique à la Seedbox impossible : ${e.message}`, "warn");
+        else alertModal("Seedbox", e.message);
     } else if (e.state === "connected") {
         closeModal(m);
         refreshSeedbox(e.seedbox);
         toast(`Seedbox connectée : ${e.seedbox.label}.`, "ok");
-        openDir(e.seedbox.home);
+        if (!e.automatic || isRemote(ui.explorer.path)) openDir(e.seedbox.home);
     } else if (e.state === "disconnected" || e.state === "forgotten") {
         refreshSeedbox(e.seedbox);
         if (isRemote(ui.explorer.path)) openDir(S.explorer_local || "");
@@ -806,7 +876,7 @@ function pickRemote(title, start, files = false) {
         });
         const btn = $(".btn--primary", m);
         const load = async (target) => {
-            const data = parse(await call("listDir", target));
+            const data = await listDirectory(target);
             path = data.path || target;
             chosen = "";
             $("#r-path", m).textContent = path.slice(5);
@@ -1013,8 +1083,22 @@ function renderPlaces() {
     if (off) off.onclick = () => send("seedboxDisconnect");
 }
 
+const pendingDirectories = new Map();
+let nextDirectoryRequest = 0;
+let explorerRequest = 0;
+
+async function listDirectory(path) {
+    const requestId = ++nextDirectoryRequest;
+    return new Promise(resolve => {
+        pendingDirectories.set(requestId, resolve);
+        send("listDirectory", requestId, path);
+    });
+}
+
 async function openDir(path, remember = true) {
-    const data = parse(await call("listDir", path || ""));
+    const requested = ++explorerRequest;
+    const data = await listDirectory(path || "");
+    if (requested !== explorerRequest) return;
     if (data.error && !data.entries.length && data.error === "Dossier introuvable.") {
         toast(`Dossier introuvable : ${path}`, "warn");
         if (!ui.explorer.path) openDir("");
@@ -1060,7 +1144,8 @@ function renderFiles() {
     if (data.error) list.innerHTML = `<li class="files__empty">${esc(data.error)}</li>`;
     else if (!entries.length) list.innerHTML = `<li class="files__empty">${ui.explorer.filter ? "Aucun élément ne correspond." : "Ce dossier est vide."}</li>`;
     else {
-        const date = (t) => t ? new Date(t * 1000).toLocaleDateString("fr-FR", { day: "2-digit", month: "short", year: "numeric" }) : "";
+        const formatter = new Intl.DateTimeFormat("fr-FR", { day: "2-digit", month: "short", year: "numeric" });
+        const date = (t) => t ? formatter.format(new Date(t * 1000)) : "";
         list.innerHTML = entries.map((e, i) => `<li class="f f--${e.kind}${ui.explorer.selected === i ? " is-sel" : ""}" data-i="${i}" draggable="true" title="${esc(e.name)}">
             <span class="f__name">${icon(e.kind === "folder" ? "folder" : e.kind)}<span>${esc(e.name)}</span></span>
             <span class="f__size">${e.dir ? "" : humanSize(e.size)}</span><span class="f__date">${date(e.modified)}</span></li>`).join("")
@@ -1538,6 +1623,14 @@ function onEvent(e) {
             actions: [["Plus tard"], ["Redémarrer", () => send("restartApp"), "primary"]],
         });
         break;
+    case "directory_result": {
+        const resolve = pendingDirectories.get(e.request_id);
+        if (resolve) {
+            pendingDirectories.delete(e.request_id);
+            resolve(e.data);
+        }
+        break;
+    }
     case "seedbox": seedboxEvent(e); break;
     case "client_state": S.client = e.client; toast("Connexion au client oubliée.", "ok"); break;
     case "tool_started": case "tool_progress": case "tool_done": toolEvent(e); break;

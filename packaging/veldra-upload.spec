@@ -15,12 +15,15 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - fourni par PyInstaller
 
+webview2 = ROOT / "build" / "webview2"
+webview2_files = [(str(path), "webview2") for path in webview2.iterdir()] if sys.platform == "win32" and webview2.is_dir() else []
+
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
     pathex=[str(ROOT)],
     # Outils Node de préparation (envoi aux clients BitTorrent, NFO FFmpeg) :
     # lancés avec le Node.js du système, embarqués avec leurs dépendances.
-    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")],
+    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files,
     hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
                    "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine", "paramiko"],
     excludes=[

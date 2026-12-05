@@ -207,12 +207,17 @@ class Seedbox:
         with self.lock:
             return self.require().save_created_torrent(destination, name, data)
 
-    def is_directory(self, path: str) -> bool:
+    def creation_source_size(self, path: str) -> Optional[int]:
         with self.lock:
             try:
-                return stat.S_ISDIR(self.require().client.lstat(path).st_mode)
-            except (OSError, sftp.SftpError):
-                return False
+                info = self.require().client.lstat(path)
+            except FileNotFoundError:
+                raise ValueError("Le fichier ou dossier sélectionné est introuvable sur la Seedbox.") from None
+        if stat.S_ISDIR(info.st_mode):
+            return None
+        if stat.S_ISREG(info.st_mode):
+            return info.st_size
+        raise ValueError("Sélectionnez un fichier ou un dossier ordinaire sur la Seedbox.")
 
     def node_credentials(self) -> dict:
         """Accès SFTP pour l'analyse FFmpeg à distance (outil Node)."""
@@ -279,8 +284,10 @@ def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: 
     return status
 
 
-def create_with_rutorrent(profile: dict, source: str, announce: str, progress: Callable[[], None]) -> bytes:
-    return rutorrent.create_pack(check_client_profile(profile), source, announce, progress)
+def create_with_rutorrent(profile: dict, source: str, announce: str, progress: Callable[[], None],
+                          *, expected_size: Optional[int] = None) -> bytes:
+    return rutorrent.create_pack(check_client_profile(profile), source, announce, progress,
+                                 expected_size=expected_size)
 
 
 # ---------------------------------------------------------------------------
