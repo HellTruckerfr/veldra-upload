@@ -444,3 +444,19 @@ class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
         meta = self.make_pack(["S01/S01E01.mkv","S02/S02E01.mkv"], "Test")
         self.assertEqual(core.infer_series_pack(meta, meta.name), "Plusieurs saisons")
         self.assertEqual(core.infer_series_pack(meta, "Test.Integrale"), "Série complète")
+
+
+class SuggestedTitleTests(unittest.TestCase):
+    def test_published_title_keeps_declared_release_tags(self):
+        item = core.PreviewItem(Path("aquaman.torrent"), category_slug="films", title=(
+            "AQUAMAN.2018.IMAX.2160P.CUSTOM.VF2.MULTi.BLURAY.REMUX.HEVC."
+            "HDR10.DV.THD.ATMOS.DTS-HD.MA.AC3-KENOBi3838.mkv.torrent"
+        ), attribute_labels=["Source : BluRay (auto, nom)"])
+        self.assertEqual(core.suggest_veldra_title(item),
+            "AQUAMAN.2018.IMAX.CUSTOM.VF2.MULTi.2160p.BluRay.REMUX.HDR10.DV."
+            "THD.ATMOS.DTS-HD.MA.AC3.HEVC-KENOBi3838")
+
+    def test_fallback_source_ignores_analysis_label_suffix(self):
+        item = core.PreviewItem(Path("film.torrent"), category_slug="films",
+            title="Film.2018.1080p", attribute_labels=["Source : BluRay (auto, nom)"])
+        self.assertEqual(core.suggest_veldra_title(item), "Film.2018.1080p.BluRay")

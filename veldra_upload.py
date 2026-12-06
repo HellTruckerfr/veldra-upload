@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.4"
+__version__ = "2.1.5"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1493,13 +1493,17 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     """Propose un titre affiché au format Actuel à partir des informations connues."""
     if item.category_slug not in {"films", "series"}:
         return ""
-    original = re.sub(r"(?i)\.(?:torrent|mkv|mp4|avi|m4v|ts|mov|webm)$", "", item.title.strip())
+    original = re.sub(r"(?i)(?:\.(?:torrent|mkv|mp4|avi|m4v|ts|mov|webm))+$", "", item.title.strip())
     parsed = tmdb.parse_release_name(original)
     title = unicodedata.normalize("NFKD", parsed.query).encode("ascii", "ignore").decode("ascii")
     title = ".".join(re.findall(r"[A-Za-z0-9]+", title))
     if not title:
         return ""
-    attributes = dict(label.split(" : ", 1) for label in item.attribute_labels if " : " in label)
+    attributes = {
+        key: re.sub(r"\s*\((?:auto|manuel|csv|règle)(?:\s*,[^()]*)?\)$", "", value, flags=re.I)
+        for label in item.attribute_labels if " : " in label
+        for key, value in [label.split(" : ", 1)]
+    }
     marker = ""
     if item.category_slug == "films" and parsed.year:
         marker = str(parsed.year)
@@ -1517,22 +1521,33 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         found = re.search(pattern, original, re.IGNORECASE)
         return found[0] if found else ""
 
-    language = token(r"\b(?:MULTi|FRENCH)[._ -](?:VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
+    language = token(r"\b(?:MULTi|VF2|FRENCH)[._ -](?:MULTi|VF2|VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
     if language:
-        language = re.sub(r"^MULTI", "MULTi", language.upper()).replace("_", ".").replace(" ", ".")
+        language = re.sub(r"\bMULTI\b", "MULTi", re.sub(r"[._ -]", ".", language.upper()))
     else:
         language = attributes.get("Langue audio", "").split(" (", 1)[0]
     resolution = token(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b").lower()
     resolution = resolution or attributes.get("Résolution", "").split(" / ")[-1]
-    source = attributes.get("Source", "") or token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|Blu[._ -]?Ray|BDRip|HDTV|DVDRip)\b")
-    source = {"webdl": "WEB-DL", "webrip": "WEBRip", "bluray": "BluRay", "bdrip": "BDRip",
-              "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(re.sub(r"[._ -]", "", source.lower()), source)
-    codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC)\b")
-    codec = re.sub(r"[._ -]", "", codec)
-    if not codec:
-        codec = item.detected_video_codec
-    team = re.search(r"(?i)(?:x26[45]|h26[45]|av1|hevc)-([A-Za-z0-9][A-Za-z0-9_-]*)$", original)
-    parts = [title, marker, language, resolution, source, codec]
+    declared_source = token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|Blu[._ -]?Ray(?:[._ -]REMUX)?|BDRip|HDTV|DVDRip|WEB)\b")
+    source = declared_source or attributes.get("Source", "")
+    source_key = re.sub(r"[._ -]", "", source.lower())
+    source = {"webdl": "WEB-DL", "webrip": "WEBRip", "web": "WEB", "bluray": "BluRay",
+              "blurayremux": "BluRay.REMUX", "bdrip": "BDRip",
+              "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(source_key, "")
+    codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC)\b")
+    codec = re.sub(r"[._ -]", "", codec) or item.detected_video_codec
+    quality = re.search(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b", original, re.I)
+    technical = original[quality.end():] if quality else ""
+    team = re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", technical)
+    if team and team[1].casefold() in {"dl", "rip", "hd", "ac3", "remux"}:
+        team = None
+    if team:
+        technical = technical[:team.start()]
+    declared = r"\b(?:HDR10\+?|HDR|DV|SDR|DTS[._ -]HD[._ -]MA|DTS|TRUEHD|THD|ATMOS|E[._ -]?AC3|AC3|DDP|AAC|FLAC)(?:[._ -]?[1257]\.[01])?(?![\w+])"
+    technical_tags = list(dict.fromkeys(match[0].upper() for match in re.finditer(declared, technical, re.I)))
+    edition = [tag for tag in ("IMAX", "CUSTOM", "REPACK", "PROPER") if token(r"\b" + tag + r"\b")]
+    platform = token(r"\b(?:AMZN|DSNP|NF|ATVP|HMAX)\b") if source.startswith("WEB") else ""
+    parts = [title, marker, *edition, language, resolution, platform, source, *technical_tags, codec]
     proposed = ".".join(part for part in parts if part)
     return proposed + (f"-{team[1]}" if team else "")
 
