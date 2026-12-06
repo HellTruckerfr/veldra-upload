@@ -360,6 +360,7 @@ class Backend(QObject):
     @Slot()
     def forceQuit(self) -> None:  # noqa: N802
         self.create_cancel.set()
+        self.scan_cancel.set()
         self.stop_requested.set()
         self.win.force_close()
 
@@ -641,6 +642,34 @@ class Backend(QObject):
     def _directory_error(path: str) -> dict:
         return {"path": path, "entries": [], "crumbs": [], "parent": None,
                 "torrents": 0, "error": "Lecture du dossier indisponible. Réessayez."}
+
+    @Slot(int, str, str, bool)
+    def previewContent(self, request_id: int, source: str, method: str, each: bool) -> None:  # noqa: N802
+        if not self.directory_slots.acquire(blocking=False):
+            self.emit("content_result", request_id=request_id, data={"error": "Attendez la fin des lectures en cours."})
+            return
+        def worker():
+            try:
+                data = outils.creation_inventory(source, method, each, self.seedbox)
+            except (OSError, ValueError, EOFError, creator.CreateError) as exc:
+                data = {"error": str(exc)}
+            except Exception as exc:
+                data = {"error": f"Lecture impossible ({type(exc).__name__})."}
+            finally:
+                self.directory_slots.release()
+            self.queue.put(("content_result", (request_id, data)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int, result=str)
+    def torrentContent(self, item_id: int) -> str:  # noqa: N802
+        item = self.items.get(item_id)
+        if item is None or item.meta is None:
+            return json.dumps({"error": "Torrent introuvable."})
+        meta = item.meta
+        entries = [{"path": "/".join(parts) if meta.multi_file else meta.root_name, "size": size,
+                    "padding": index in meta.padding_indexes}
+                   for index, (parts, size) in enumerate(meta.files)]
+        return json.dumps({"name": meta.root_name, "entries": entries, "count": len(entries), "size": meta.size, "torrents": 1}, ensure_ascii=False)
 
     @Slot(result=str)
     def places(self) -> str:
@@ -1034,6 +1063,7 @@ class Backend(QObject):
                 return
             profile = {"type": "rutorrent", "address": saved["address"], "username": saved["username"],
                        "password": prefs_store.load_secret("client_password")}
+        self.create_cancel.clear()
         self.creating = True
         self.tool_busy = "create"
         self._refresh()
@@ -1046,14 +1076,17 @@ class Backend(QObject):
         import posixpath
         name = posixpath.basename(source)
         made, errors = [], []
+        cancelled = False
         try:
+            core.seed.check_cancel(self.create_cancel.is_set)
             size = self.seedbox.creation_source_size(source)
             pack = size is None
             if method == "rutorrent":
                 self.queue.put(("create_progress", (1, 1, name + " (calcul sur la seedbox par ruTorrent)", 0, 0)))
                 data = outils.create_with_rutorrent(
                     {**profile, "address": profile["address"]}, outils.client_folder(outils.PREFIX + source, profile),
-                    announce, lambda: None, expected_size=size)
+                    announce, lambda: None, expected_size=size, cancel=self.create_cancel.is_set)
+                core.seed.check_cancel(self.create_cancel.is_set)
                 target = self.seedbox.save_torrent(destination, name, data)
             else:
                 last = [0.0]
@@ -1063,11 +1096,15 @@ class Backend(QObject):
                     if now - last[0] > 0.2 or done == total:
                         last[0] = now
                         self.queue.put(("create_progress", (1, 1, name, done, total)))
-                target = self.seedbox.create_torrent(source, destination, announce, pack, progress)
+                target = self.seedbox.create_torrent(source, destination, announce, pack, progress, self.create_cancel.is_set)
             made.append(posixpath.basename(target))
+        except core.seed.ScanCancelled:
+            cancelled = True
         except (ValueError, OSError, EOFError) as exc:
             errors.append(f"{name} : {exc}")
-        self.queue.put(("remote_create_done", (made, errors, outils.PREFIX + destination, outils.PREFIX + posixpath.dirname(source))))
+        except Exception as exc:  # always release the creation state
+            errors.append(f"{name} : erreur de création ({type(exc).__name__})")
+        self.queue.put(("remote_create_done", (made, errors, outils.PREFIX + destination, outils.PREFIX + posixpath.dirname(source), cancelled)))
 
     # ---------------------------------------------------------------- analyse
 
@@ -1154,6 +1191,9 @@ class Backend(QObject):
         recursive = options.get("recursive", True) is not False
         pack_kind = str(options.get("pack_kind") or "")
         pack_kind = pack_kind if pack_kind in PACK_KINDS and pack_kind else None
+        if pack_kind == "Série complète":
+            recursive = not bool(options.get("created_files"))
+            forced = forced or "series"
 
         self._clear_stage()
         if remote_folder:
@@ -1173,7 +1213,7 @@ class Backend(QObject):
         self.items.clear()
         self.order.clear()
         self.scanning = True
-        self.emit("scan_started", folder=folder_text, data_dir=data_text)
+        self.emit("scan_started", folder=folder_text, data_dir=data_text, pack_kind=pack_kind or "")
         self.log(f"Analyse de {folder_text} …")
         self._refresh()
         threading.Thread(
@@ -1214,6 +1254,10 @@ class Backend(QObject):
                 files = self.seedbox.stage_torrents(remote_folder, folder, recursive, limit, cancel)
             else:
                 files = core.discover_torrents(folder, recursive, cancel=cancel)
+            selected_names = self.scan_options.get("created_files")
+            selected_names = {name for name in selected_names if isinstance(name, str) and Path(name).name == name and name.lower().endswith(".torrent")} if isinstance(selected_names, list) else set()
+            if selected_names:
+                files = [path for path in files if path.parent == folder and path.name in selected_names]
             total = len(files)
             if limit > 0:
                 files = files[:limit]
@@ -1227,6 +1271,15 @@ class Backend(QObject):
                 except ValueError:
                     relative = torrent_path
                 origin_path = Path(self._display_path(torrent_path)) if remote_folder else None
+                if pack_kind == "Série complète":
+                    try:
+                        meta = core.read_torrent(torrent_path)
+                        folder_name = (remote_folder or str(folder)).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                        if not core.is_integral_candidate(meta, folder_name, bool(selected_names)):
+                            filtered += 1
+                            continue
+                    except (ValueError, OSError):
+                        pass  # présenter les erreurs de lecture habituelles
                 item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog,
                                           pack_kind=pack_kind, origin_path=origin_path)
                 manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
@@ -1249,6 +1302,12 @@ class Backend(QObject):
                     if item.meta is not None:
                         item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
                         if item.client_data_dir:
+                            if (item.category_slug in {"series", "films"} and item.meta.multi_file
+                                    and item.category_error and "Résolution" in item.category_error and not manual):
+                                item.technical_features = outils.sample_pack_nfo(item.meta, item.client_data_dir, self.seedbox, cancel)
+                                if item.technical_features:
+                                    override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
+                                    core.validate_preview_category(item, self.config, override, forced, self.catalog, pack_kind=pack_kind)
                             remote = outils.remote_path(item.client_data_dir)
                             current_seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
                                                       remote_verify=self.seedbox.verifier(remote, cancel) if remote else None)
@@ -1719,7 +1778,7 @@ class Backend(QObject):
 
     @Slot(str)
     def createStart(self, options_json: str) -> None:  # noqa: N802
-        if self.creating:
+        if self.creating or self.publishing:
             return
         try:
             options = json.loads(options_json)
@@ -1750,7 +1809,7 @@ class Backend(QObject):
             if not source.is_dir():
                 self.emit("alert", title="Dossier attendu", message="Cette option demande un dossier.")
                 return
-            sources = sorted(p for p in source.iterdir() if not p.name.startswith(".") and not p.is_symlink())
+            sources = sorted(p for p in source.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo")))
         else:
             sources = [source]
         announce = self.account.announce_urls[0] if self.account and self.account.announce_urls else ""
@@ -1768,7 +1827,9 @@ class Backend(QObject):
 
     @Slot()
     def createCancel(self) -> None:  # noqa: N802
-        self.create_cancel.set()
+        if self.creating:
+            self.create_cancel.set()
+            self.emit("create_cancelling")
 
     def _create_worker(self, sources: list[Path], output: Path, private: bool, announce: str) -> None:
         made, errors = [], []
@@ -1788,7 +1849,8 @@ class Backend(QObject):
                                                  progress=progress, cancelled=self.create_cancel.is_set)
                 made.append(created)
             except (creator.CreateError, OSError) as exc:
-                errors.append(f"{source.name} : {exc}")
+                if not self.create_cancel.is_set():
+                    errors.append(f"{source.name} : {exc}")
         self.queue.put(("create_done", (made, errors, output, sources)))
 
     # ------------------------------------------------------------ mises à jour
@@ -1916,6 +1978,9 @@ class Backend(QObject):
         elif kind == "directory_result":
             request_id, data = payload
             self.emit("directory_result", request_id=request_id, data=data)
+        elif kind == "content_result":
+            request_id, data = payload
+            self.emit("content_result", request_id=request_id, data=data)
         elif kind == "seedbox_fingerprint":
             self.seedbox_connecting = False
             values, fingerprint = payload
@@ -1950,14 +2015,14 @@ class Backend(QObject):
             self.emit("tool_done", tool=tool, message=message, ok=ok)
             self._refresh()
         elif kind == "remote_create_done":
-            made, errors, output, parent = payload
+            made, errors, output, parent, cancelled = payload
             self.creating = False
             self.tool_busy = ""
             for name in made:
                 self.log(f"Créé sur la seedbox : {name}", "ok")
             for error in errors:
                 self.log(f"Non créé : {error}", "warn")
-            self.emit("create_done", made=len(made), errors=errors, output=output, data_parent=parent)
+            self.emit("create_done", made=len(made), files=made, errors=errors, output=output, data_parent=parent, cancelled=cancelled)
             self._refresh()
         elif kind == "scan_cancelled":
             self.scanning = False
@@ -2033,7 +2098,7 @@ class Backend(QObject):
             for error in errors:
                 self.log(f"Non créé : {error}", "warn")
             parent = str(sources[0].parent) if sources else ""
-            self.emit("create_done", made=len(made), errors=errors, output=str(output), data_parent=parent)
+            self.emit("create_done", made=len(made), files=[created.path.name for created in made], errors=errors, output=str(output), data_parent=parent, cancelled=self.create_cancel.is_set())
             self._refresh()
         elif kind == "update_result":
             release, manual = payload
@@ -2388,9 +2453,10 @@ class DesktopWindow(QMainWindow):
             self.backend.emit("escape")
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if not self.allow_close and (self.backend.publishing or self.backend.creating or self.backend.tool_busy):
+        if self.backend.publishing or self.backend.creating or self.backend.scanning or self.backend.tool_busy:
             event.ignore()
-            self.backend.emit("confirm_quit")
+            if not self.allow_close:
+                self.backend.emit("confirm_quit")
             return
         self.backend.save_prefs()
         self.backend.scan_cancel.set()
@@ -2404,8 +2470,17 @@ class DesktopWindow(QMainWindow):
 
     @Slot()
     def force_close(self) -> None:
+        if self.allow_close:
+            return
         self.allow_close = True
-        self.close()
+        self.backend.emit("quit_waiting")
+        self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self.backend.creating or self.backend.publishing or self.backend.scanning or self.backend.tool_busy:
+            QTimer.singleShot(150, self._finish_close)
+        else:
+            self.close()
 
 
 def _place_first_window(window: DesktopWindow, fullscreen: bool) -> None:

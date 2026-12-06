@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.6"
+__version__ = "2.1.7"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1459,6 +1459,14 @@ def pack_seasons(meta: TorrentMeta) -> set[int]:
     }
 
 
+def is_integral_candidate(meta: TorrentMeta, folder_name: str, selected_created: bool = False) -> bool:
+    if not meta.multi_file or len(pack_videos(meta)) < 2:
+        return False
+    return (selected_created or meta.root_name.casefold() == folder_name.casefold()
+            or len(pack_seasons(meta)) > 1
+            or bool(re.search(r"(?i)\b(?:int[eé]grale|s[eé]rie[._ -]+compl[eè]te|complete[._ -]+series)\b", meta.root_name)))
+
+
 def pack_episode_map(meta: TorrentMeta) -> dict[int, set[int]]:
     episodes: dict[int, set[int]] = {}
     for parts in pack_videos(meta):
@@ -1478,7 +1486,7 @@ def pack_episode_map(meta: TorrentMeta) -> dict[int, set[int]]:
     return episodes
 
 
-def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None) -> str:
+def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None, *, series_ended: bool = False) -> str:
     """Never claim a complete season from its name or number of files alone."""
     videos = pack_videos(meta)
     if not videos:
@@ -1487,6 +1495,18 @@ def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None) -> str:
         return "Série complète"
     seasons = pack_seasons(meta)
     episodes = pack_episode_map(meta)
+    if series_ended and season_counts and all(count > 0 for count in season_counts.values()):
+        # Certaines intégrales d'anime numérotent E001…E153 indépendamment
+        # du découpage des saisons par TMDB.
+        normal = set(episodes) == set(season_counts) and all(episodes.get(season) == set(range(1, count + 1)) for season, count in season_counts.items())
+        absolute = set()
+        for parts in videos:
+            match = re.search(r"(?i)(?:^|[ ._-])E(?:P)?[ ._-]*(\d{1,4})(?=$|[ ._-])", parts[-1])
+            if match:
+                absolute.add(int(match[1]))
+        total = sum(season_counts.values())
+        if (normal or absolute == set(range(1, total + 1))) and len(videos) >= total:
+            return "Série complète"
     if len(videos) == 1 and sum(map(len, episodes.values())) == 1:
         return "Épisode"
     if season_counts and len(seasons) == 1:
@@ -1529,7 +1549,7 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         marker = str(parsed.year)
     elif item.category_slug == "series":
         if attributes.get("Découpage") == "Série complète":
-            marker = "Integrale"
+            marker = "INTEGRALE"
         elif attributes.get("Découpage") == "Saison complète" and item.meta and len(seasons := pack_seasons(item.meta)) == 1:
             marker = f"S{next(iter(seasons)):02d}"
         elif parsed.season:
@@ -1537,9 +1557,19 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             if parsed.episode:
                 marker += f"E{parsed.episode:02d}"
 
+    pack_names = [Path(parts[-1]).stem for parts in pack_videos(item.meta)] if item.meta and item.meta.multi_file else []
+
+    def consensus(values: list[str]) -> str:
+        known = [value for value in values if value]
+        if not known or len(known) * 5 < len(values) * 4 or len({value.casefold() for value in known}) != 1:
+            return ""
+        return known[0]
+
     def token(pattern: str) -> str:
         found = re.search(pattern, original, re.IGNORECASE)
-        return found[0] if found else ""
+        if found:
+            return found[0]
+        return consensus([match[0] if (match := re.search(pattern, name, re.I)) else "" for name in pack_names])
 
     language = token(r"\b(?:MULTi|VF2|FRENCH)[._ -](?:MULTi|VF2|TRUEFRENCH|VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
     if language:
@@ -1566,26 +1596,46 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         technical = technical[:team.start()]
     declared = r"\b(?:HDR10\+?|HDR|DV|SDR|DTS[._ -]HD[._ -]MA|DTS|TRUEHD|THD|ATMOS|E[._ -]?AC3|AC3|DDP|AAC|FLAC)(?:[._ -]?[1257]\.[01])?(?![\w+])"
     technical_tags = list(dict.fromkeys(match[0].upper() for match in re.finditer(declared, technical, re.I)))
+    if not technical_tags and pack_names:
+        def tags_in_name(name):
+            marker = re.search(r"\b(?:E?(?:480p|576p|720p|1080[pi]|1440p|2160p)|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I)
+            return ".".join(dict.fromkeys(match[0].upper() for match in re.finditer(declared, name[marker.end():] if marker else "", re.I)))
+        common_tags = consensus([tags_in_name(name) for name in pack_names])
+        technical_tags = common_tags.split(".") if common_tags else []
+    if not team and pack_names:
+        common_team = consensus([match[1] if (re.search(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I) and (match := re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", name))) else "" for name in pack_names])
+        if common_team.casefold() in {"dl", "rip", "hd", "ac3", "remux"}:
+            common_team = ""
+    else:
+        common_team = ""
     edition = [tag for tag in ("IMAX", "CUSTOM", "REPACK", "PROPER") if token(r"\b" + tag + r"\b")]
     platform = token(r"\b(?:AMZN|DSNP|NF|ATVP|HMAX)\b") if source.startswith("WEB") else ""
-    parts = [title, marker, *edition, language, resolution, platform, source, *technical_tags, codec]
+    remastered = "REMASTERED" if token(r"\bREMASTERED\b") else ""
+    parts = [title, marker, *edition, language, resolution, platform, source, remastered, *technical_tags, codec]
     proposed = ".".join(part for part in parts if part)
-    return proposed + (f"-{team[1]}" if team else "")
+    release_group = team[1] if team else common_team
+    return proposed + (f"-{release_group}" if release_group else "")
 
 
-def pack_attribute_hints(meta: TorrentMeta, title: str, *, series_pack: bool = True, season_counts=None) -> dict[str, str]:
+def pack_attribute_hints(meta: TorrentMeta, title: str, *, series_pack: bool = True, season_counts=None, series_ended: bool = False) -> dict[str, str]:
     videos = pack_videos(meta)
     if not meta.multi_file or not videos:
         return {}
     hints = {}
     if series_pack:
-        hints["decoupage"] = infer_series_pack(meta, title, season_counts)
+        hints["decoupage"] = infer_series_pack(meta, title, season_counts, series_ended=series_ended)
 
-    resolution_pattern = r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b"
+    resolution_pattern = r"(?<![a-z0-9])(?:480p|576p|720p|1080[pi]|1440p|2160p)(?![a-z0-9])"
     resolutions = [set(re.findall(resolution_pattern, p[-1].lower())) for p in videos]
     resolution_tags = set.union(*resolutions)
     if all(len(values) == 1 for values in resolutions):
         hints["resolution"] = next(iter(resolution_tags)) if len(resolution_tags) == 1 else "Variable"
+    elif len(resolution_tags) == 1 and sum(len(values) == 1 for values in resolutions) >= max(2, (4 * len(resolutions) + 4) // 5):
+        # Une annexe vidéo ou un épisode au nom incomplet ne doit pas faire
+        # perdre une résolution commune à la grande majorité du pack.
+        hints["resolution"] = next(iter(resolution_tags))
+    elif len(resolution_tags) > 1 and sum(len(values) == 1 for values in resolutions) >= 2:
+        hints["resolution"] = "Variable"
     elif series_pack:
         title_resolution = set(re.findall(resolution_pattern, title.lower()))
         if len(title_resolution) == 1 and resolution_tags <= title_resolution:
@@ -1650,6 +1700,7 @@ def resolve_attributes(
     pack_kind: Optional[str] = None,
     season_counts: Optional[dict[int, int]] = None,
     auto: Optional["attrs.Detection"] = None,
+    series_ended: bool = False,
 ) -> tuple[list[int], list[str]]:
     """Résout les attributs d'un envoi et vérifie les attributs obligatoires.
 
@@ -1751,7 +1802,7 @@ def resolve_attributes(
         if group.id is not None and not group.multiple and len(chosen_by_group.get(group.id, [])) > 1:
             raise ValueError(f"un seul choix possible pour l'attribut « {group.label} »")
 
-    hints = (pack_attribute_hints(meta, title, series_pack=bool(category and category.slug == "series"), season_counts=season_counts)
+    hints = (pack_attribute_hints(meta, title, series_pack=bool(category and category.slug == "series"), season_counts=season_counts, series_ended=series_ended)
              if meta is not None and meta.multi_file else {})
     if pack_kind:
         hints["decoupage"] = pack_kind
@@ -1944,11 +1995,13 @@ def nfo_candidates(meta: TorrentMeta) -> list[tuple[str, ...]]:
     videos = [(parts, size) for parts, size in meta.files
               if parts and Path(parts[-1]).suffix.lower() in attrs.VIDEO_EXTENSIONS]
     if videos:
-        parts, _ = max(videos, key=lambda member: member[1])
-        base = parts[:-1]
-        video = parts[-1]
-        candidates.extend((base + (video + ".MediaInfo.nfo",), base + (video + ".nfo",),
-                           base + (Path(video).stem + ".nfo",)))
+        ordered = sorted(videos)
+        representatives = [ordered[0], max(videos, key=lambda member: member[1]), ordered[len(ordered)//2], ordered[-1]]
+        for parts, _ in representatives:
+            base, video = parts[:-1], parts[-1]
+            for prefix in ((meta.root_name,), ()) if meta.multi_file else ((),):
+                candidates.extend(prefix + base + (name,) for name in
+                                  (video + ".MediaInfo.nfo", video + ".nfo", Path(video).stem + ".nfo"))
     return list(dict.fromkeys(candidates))
 
 
@@ -1977,6 +2030,7 @@ class PreviewItem:
     attribute_input: str = ""
     detected_video_codec: str = ""
     tmdb_season_counts: dict[int, int] = field(default_factory=dict)
+    tmdb_series_ended: bool = False
     attribute_ids: list[int] = field(default_factory=list)
     attribute_labels: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -1987,6 +2041,7 @@ class PreviewItem:
     category_error: Optional[str] = None
     origin_path: Optional[Path] = None
     client_data_dir: str = ""
+    technical_features: list[str] = field(default_factory=list)
 
 
 def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
@@ -1996,6 +2051,8 @@ def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Op
         return None
 
     sources: list[tuple[str, list[str]]] = []
+    if item.technical_features:
+        sources.append(("NFO échantillonné", item.technical_features))
     if config.use_mediainfo and config.data_dir and attrs.mediainfo_available():
         try:
             files = seed._file_paths(item.meta, Path(config.data_dir).expanduser())
@@ -2110,6 +2167,7 @@ def validate_preview_category(item, config, override, forced_category, catalog, 
             config, override, item.title, item.category_id, catalog, item.meta, auto=detection,
             pack_kind=pack_kind if item.meta and item.meta.multi_file and item.category_slug == "series" else None,
             season_counts=item.tmdb_season_counts,
+            series_ended=item.tmdb_series_ended,
         )
     except MissingAttributes as exc:
         item.attribute_ids, item.attribute_labels = exc.ids, exc.labels
@@ -2341,6 +2399,7 @@ def apply_tmdb(
     item.extra["tmdb_id"] = match.tmdb_id
     if match.kind == "tv":
         item.tmdb_season_counts = match.season_counts
+        item.tmdb_series_ended = match.series_ended and attrs.norm(parsed.query) in {attrs.norm(match.title), attrs.norm(match.original_title)}
     if match.imdb_id and not item.extra.get("imdb_id"):
         item.extra["imdb_id"] = match.imdb_id
     if match.tvdb_id and not item.extra.get("tvdb_id"):

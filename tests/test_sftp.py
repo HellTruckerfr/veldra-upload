@@ -45,6 +45,14 @@ class SftpTests(unittest.TestCase):
             (series / "episode.nfo").write_text("sidecar")
             session = sftp.SftpSession(Mock(), WriterClient(root))
             url = "https://tracker.example.invalid/announce"
+            _, preview = session.creation_files("/Series", pack=True)
+            self.assertEqual({parts for parts, _ in preview}, {("Saison 1", "episode.mkv"), ("Saison 2", "episode.mkv"), ("credits.txt",)})
+            stopping = [False]
+            with self.assertRaises(sftp.seed.ScanCancelled):
+                session.create_torrent("/Series", "/", url, pack=True,
+                                       progress=lambda *_: stopping.__setitem__(0, True), cancel=lambda: stopping[0])
+            self.assertFalse((root / "Series.torrent").exists())
+            self.assertTrue(data.exists())
             target = session.create_torrent("/Series", "/", url, pack=True)
             meta = core.read_torrent(root / target.lstrip("/"))
             self.assertTrue(meta.private)

@@ -16,7 +16,8 @@ from pathlib import Path
 import veldra_upload as core
 
 
-def create_pack(profile, source: str, announce: str, progress, *, expected_size: int | None = None) -> bytes:
+def create_pack(profile, source: str, announce: str, progress, *, expected_size: int | None = None, cancel=None) -> bytes:
+    core.seed.check_cancel(cancel)
     address = urllib.parse.urlsplit(profile.get("address", "").strip())
     tracker = urllib.parse.urlsplit(announce)
     if (profile.get("type") != "rutorrent" or address.scheme != "https"
@@ -60,17 +61,32 @@ def create_pack(profile, source: str, announce: str, progress, *, expected_size:
     if not re.fullmatch(r"[a-fA-F0-9]{10,40}\.[0-9]{1,16}|[0-9]{1,30}", task_id):
         raise ValueError("ruTorrent n’a pas confirmé le lancement. Vérifiez le chemin vu par ruTorrent.")
     progress()
+    def check_cancel():
+        if cancel is not None and cancel():
+            try:
+                request("_task", cmd="kill", no=task_id)
+                state = json.loads(request("_task", cmd="check", no=task_id))
+                if not isinstance(state, dict) or (state.get("status") in (-1, "-1") and str(state.get("pid", "")) != "0"):
+                    raise ValueError("arrêt non confirmé")
+            except (ValueError, TypeError):
+                raise ValueError("Arrêt ruTorrent non confirmé : vérifiez la console de la seedbox.") from None
+            raise core.seed.ScanCancelled("Création annulée")
+
     deadline = time.monotonic() + 7200
     status = task.get("status")
     while status in (-1, "-1") and time.monotonic() < deadline:
-        time.sleep(3)
+        for _ in range(12):
+            check_cancel()
+            time.sleep(0.25)
         task = json.loads(request("_task", cmd="check", no=task_id))
         status = task.get("status") if isinstance(task, dict) else None
+    check_cancel()
     if status in (-1, "-1"):
         raise ValueError("Le calcul continue peut-être sur la seedbox. Ouvrez la console ruTorrent.")
     if status not in (0, "0"):
         raise ValueError("La création a échoué sur la seedbox. Consultez la console ruTorrent.")
     data = request("create", cmd="getfile", no=task_id)
+    check_cancel()
     with tempfile.TemporaryDirectory(prefix="veldra-rutorrent-") as directory:
         path = Path(directory) / "result.torrent"
         path.write_bytes(data)

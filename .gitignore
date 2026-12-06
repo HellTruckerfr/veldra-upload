@@ -21,3 +21,6 @@ state-*.json
 *.dpapi
 node_modules/
 .venv-fusion/
+
+# Runtime généré pour la construction Windows
+preparation/runtime/

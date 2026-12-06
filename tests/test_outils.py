@@ -2,6 +2,10 @@
 import unittest
 import tempfile
 import threading
+import io
+import json
+from unittest.mock import patch
+from urllib.parse import parse_qs
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +13,32 @@ import veldra_outils as outils
 
 
 class RemotePathTests(unittest.TestCase):
+    def test_integral_nfo_sample_inside_content_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            season = Path(tmp) / "Dragon Ball" / "Season 01"
+            season.mkdir(parents=True)
+            names = [f"Dragon.Ball.E{i:03d}.MULTi.BDRip.mkv" for i in range(1, 154)]
+            meta = SimpleNamespace(root_name="Dragon Ball", multi_file=True, padding_indexes=[], files=[((season.name, name), 100) for name in names])
+            (season / (names[0] + ".nfo")).write_text("Vidéo : AVC · 720 × 480", encoding="utf-8")
+            self.assertEqual(outils.sample_pack_nfo(meta, tmp), ["480p"])
+            (season / (names[-1] + ".nfo")).write_text("Vidéo : AVC · 1280 × 720", encoding="utf-8")
+            self.assertEqual(outils.sample_pack_nfo(meta, tmp), ["variable"])
+
+    def test_creation_inventory_includes_nested_seasons_without_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for season in ("S01", "S02"):
+                folder = root / season
+                folder.mkdir()
+                (folder / "episode.mkv").write_bytes(b"abc")
+                (folder / "episode.nfo").write_text("report")
+            data = outils.creation_inventory(tmp, "local")
+            self.assertEqual(data["count"], 2)
+            self.assertEqual(data["size"], 6)
+            self.assertEqual(data["torrents"], 1)
+            self.assertEqual({e["path"] for e in data["entries"]}, {"S01/episode.mkv", "S02/episode.mkv"})
+            self.assertEqual(outils.creation_inventory(tmp, "local", True)["torrents"], 2)
+
     def test_remote_folder_uses_exact_bitTorrent_root(self):
         meta = SimpleNamespace(root_name="Film", multi_file=True, files=[(("video.mkv",), 10)])
         class Session:
@@ -54,6 +84,21 @@ class RemotePathTests(unittest.TestCase):
 
 
 class ClientProfileTests(unittest.TestCase):
+    def test_rutorrent_cancel_only_own_task(self):
+        import veldra_rutorrent as ru
+        calls = []
+        def response(request, timeout):
+            fields = parse_qs(request.data.decode())
+            command = fields["cmd"][0]
+            calls.append((command, fields.get("no")))
+            payload = {"no": "123", "status": -1} if command == "create" else ({"pid": 0, "status": -1} if command == "check" else True)
+            return io.BytesIO(json.dumps(payload).encode())
+        stop = [False]
+        with patch.object(ru.core._OPENER, "open", side_effect=response):
+            with self.assertRaises(ru.core.seed.ScanCancelled):
+                ru.create_pack({"type": "rutorrent", "address": "https://example.invalid/rutorrent"}, "/Series", "https://tracker.example.invalid/announce", lambda: stop.__setitem__(0, True), cancel=lambda: stop[0])
+        self.assertEqual(calls, [("create", None), ("kill", ["123"]), ("check", ["123"])])
+
     def test_requires_known_client_and_address(self) -> None:
         with self.assertRaises(ValueError):
             outils.check_client_profile({"type": "utorrent", "address": "http://x"})

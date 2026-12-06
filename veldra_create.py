@@ -53,7 +53,7 @@ def auto_piece_length(total_size: int) -> int:
     return piece
 
 
-def list_files(source: Path) -> list[tuple[Path, list[str], int]]:
+def list_files(source: Path, cancelled=None) -> list[tuple[Path, list[str], int]]:
     """Fichiers à inclure : (chemin, segments relatifs, taille), triés.
 
     Les liens symboliques et les fichiers cachés (`.xxx`) sont ignorés.
@@ -61,20 +61,26 @@ def list_files(source: Path) -> list[tuple[Path, list[str], int]]:
     if source.is_symlink():
         raise CreateError(f"lien symbolique refusé : {source.name}")
     if source.is_file():
+        if source.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo")):
+            raise CreateError("Choisissez le média, pas un torrent ni un NFO.")
         return [(source, [source.name], source.stat().st_size)]
     if not source.is_dir():
         raise CreateError(f"introuvable : {source}")
 
     entries: list[tuple[Path, list[str], int]] = []
     for root, dirs, files in os.walk(source):
+        if cancelled and cancelled():
+            raise CreateError("création annulée")
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(root) / d).is_symlink())
         for name in sorted(files):
-            if name.startswith("."):
+            if name.startswith(".") or name.lower().endswith((".torrent", ".torrent.tmp", ".nfo")):
                 continue
             path = Path(root) / name
             if path.is_symlink() or not path.is_file():
                 continue
             entries.append((path, list(path.relative_to(source).parts), path.stat().st_size))
+            if len(entries) > 20000:
+                raise CreateError("Trop de fichiers dans ce dossier.")
     if not entries:
         raise CreateError(f"dossier vide : {source.name}")
     return entries
@@ -104,7 +110,7 @@ def create_torrent(
 ) -> CreatedTorrent:
     """Crée `<destination_dir>/<nom>.torrent` et le retourne."""
     source = Path(source)
-    files = list_files(source)
+    files = list_files(source, cancelled)
     total = sum(size for _, _, size in files)
     if total == 0:
         raise CreateError(f"contenu vide : {source.name}")
@@ -150,7 +156,21 @@ def create_torrent(
     if comment:
         metainfo["comment"] = comment
 
+    if cancelled and cancelled():
+        raise CreateError("création annulée")
     tmp = target.with_name(target.name + ".tmp")
-    tmp.write_bytes(bencode(metainfo))
-    os.replace(tmp, target)
+    with tmp.open("xb") as handle:
+        try:
+            handle.write(bencode(metainfo))
+            handle.flush()
+        except BaseException:
+            handle.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        if cancelled and cancelled():
+            raise CreateError("création annulée")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return CreatedTorrent(target, source.name, total, len(files), len(hashes) // 20, piece)

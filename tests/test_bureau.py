@@ -19,8 +19,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 import veldra_upload as core
 from unittest.mock import patch
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -34,6 +36,22 @@ try:
     HAVE_QT = True
 except ImportError:  # pragma: no cover - dépend de l'installation
     HAVE_QT = False
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 non installé")
+class SafeCloseTests(unittest.TestCase):
+    def test_close_waits_for_active_creation(self):
+        from veldra_desktop import DesktopWindow, QTimer
+        backend = SimpleNamespace(creating=True, publishing=False, scanning=False, tool_busy="create")
+        window = SimpleNamespace(backend=backend, close=Mock(), _finish_close=Mock())
+        with patch.object(QTimer, "singleShot") as timer:
+            DesktopWindow._finish_close(window)
+            timer.assert_called_once_with(150, window._finish_close)
+            window.close.assert_not_called()
+        backend.creating = False
+        backend.tool_busy = ""
+        DesktopWindow._finish_close(window)
+        window.close.assert_called_once()
 
 
 class AppLoginTests(unittest.TestCase):

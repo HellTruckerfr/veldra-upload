@@ -198,30 +198,30 @@ class SftpSession:
                 raise seed.SeedError("données incomplètes sur la seedbox : " + posixpath.basename(path))
         return path
 
-    def create_torrent(self, source: str, destination: str, announce: str, *, pack: bool, progress=None) -> str:
-        url = urlsplit(announce)
-        if url.scheme not in {"http", "https", "udp"} or not url.hostname or url.fragment:
-            raise SftpError("Saisissez une URL d’annonce HTTP, HTTPS ou UDP sans fragment.")
+    def creation_files(self, source: str, *, pack: bool, cancel=None, include_annexes: bool = False):
+        """Inventaire des fichiers avant le calcul, sans lire les médias."""
+        seed.check_cancel(cancel)
         parent = self.directory(posixpath.dirname(source))
         name = posixpath.basename(source)
         if not valid_segment(name, portable=True):
             raise SftpError("Le nom sélectionné ne peut pas être utilisé dans un torrent.")
         root = self.checked_path(parent, (name,), directory=pack)
-        folder = self.directory(destination)
         files = []
         visited = 0
 
         def collect(parts):
             nonlocal visited
+            seed.check_cancel(cancel)
             if len(parts) > MAX_DEPTH:
                 raise SftpError("Le dossier est trop profond.")
             current = self.checked_path(root, parts, directory=True)
             for entry in self.entries(current):
+                seed.check_cancel(cancel)
                 visited += 1
                 if visited > MAX_ENTRIES:
                     raise SftpError("Le lot contient trop d’entrées.")
                 part = entry.filename
-                if part == ".veldra-torrents" or part.lower().endswith((".torrent", ".nfo")):
+                if not include_annexes and (part == ".veldra-torrents" or part.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))):
                     continue
                 if not valid_segment(part, portable=True):
                     raise SftpError("Nom de fichier incompatible avec le torrent.")
@@ -237,6 +237,16 @@ class SftpSession:
             if name.lower().endswith((".torrent", ".nfo")):
                 raise SftpError("Choisissez le média, pas son torrent ni son NFO.")
             files.append(((), self.client.lstat(root).st_size))
+        return root, files
+
+    def create_torrent(self, source: str, destination: str, announce: str, *, pack: bool, progress=None, cancel=None) -> str:
+        seed.check_cancel(cancel)
+        url = urlsplit(announce)
+        if url.scheme not in {"http", "https", "udp"} or not url.hostname or url.fragment:
+            raise SftpError("Saisissez une URL d’annonce HTTP, HTTPS ou UDP sans fragment.")
+        name = posixpath.basename(source)
+        folder = self.directory(destination)
+        root, files = self.creation_files(source, pack=pack, cancel=cancel)
         total = sum(size for _, size in files)
         if not total:
             raise SftpError("Aucune donnée à inclure dans le torrent.")
@@ -250,12 +260,14 @@ class SftpSession:
         space = length
         done = 0
         for parts, size in files:
+            seed.check_cancel(cancel)
             path = self.checked_path(root, parts) if pack else root
             before = self.client.lstat(path)
             if before.st_size != size:
                 raise SftpError("Les données ont changé pendant la préparation.")
             with self.client.open(path, "rb") as handle:
                 for data in _read_sftp_batches(handle, size):
+                    seed.check_cancel(cancel)
                     block = memoryview(data)
                     while block:
                         count = min(len(block), space)
@@ -280,6 +292,7 @@ class SftpSession:
         else:
             info["length"] = total
         data = _bencode({"announce": announce, "info": info})
+        seed.check_cancel(cancel)
         return self.save_created_torrent(folder, name, data)
 
     def save_created_torrent(self, destination: str, name: str, data: bytes) -> str:

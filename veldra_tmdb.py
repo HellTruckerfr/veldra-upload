@@ -176,6 +176,7 @@ class TmdbMatch:
     tvdb_id: Optional[int] = None
     poster_url: str = ""
     season_counts: dict[int, int] = field(default_factory=dict)
+    series_ended: bool = False
 
     def description(self, release_name: str, size: str, files: int) -> str:
         head = f"{self.title} ({self.year})" if self.year else self.title
@@ -239,10 +240,6 @@ class TmdbClient:
             return self._cache[cache_key]
 
         match = self._search_kind(parsed.kind, parsed.query, parsed.year)
-        if match is None and parsed.year is not None:
-            match = self._search_kind(parsed.kind, parsed.query, None)
-        if match is None and parsed.kind == "movie":
-            match = self._search_kind("tv", parsed.query, parsed.year)
         self._cache[cache_key] = match
         return match
 
@@ -252,9 +249,23 @@ class TmdbClient:
             params["year" if kind == "movie" else "first_air_date_year"] = year
         data = self._get(f"/search/{kind}", params)
         results = data.get("results") or []
-        if not results:
+        def key(value):
+            return re.sub(r"[^\w]+", " ", str(value).casefold()).strip()
+
+        target = key(query)
+        matches = {}
+        for result in results:
+            if not isinstance(result, dict) or not result.get("id"):
+                continue
+            if target not in {key(result.get(field, "")) for field in ("title", "original_title", "name", "original_name")}:
+                continue
+            date = str(result.get("release_date") or result.get("first_air_date") or "")
+            if year is not None and date[:4] != str(year):
+                continue
+            matches[int(result["id"])] = result
+        if len(matches) != 1:
             return None
-        return self.details(kind, int(results[0]["id"]))
+        return self.details(kind, next(iter(matches)))
 
     def details(self, kind: str, tmdb_id: int) -> TmdbMatch:
         data = self._get(f"/{kind}/{tmdb_id}", {"language": self.language, "append_to_response": "external_ids"})
@@ -283,6 +294,7 @@ class TmdbClient:
                 and type(season.get("episode_count")) is int
                 and 0 < season["season_number"] <= 999 and 0 < season["episode_count"] <= 2000
             } if kind == "tv" else {},
+            series_ended=kind == "tv" and str(data.get("status") or "").casefold() in {"ended", "canceled", "cancelled"},
         )
 
 

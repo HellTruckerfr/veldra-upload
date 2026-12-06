@@ -38,6 +38,12 @@ GROUPS = [
 
 
 class FeatureTests(unittest.TestCase):
+    def test_nfo_resolution_from_video_dimensions(self):
+        self.assertIn("480p", attrs.features_from_nfo("Vidéo : AVC · 720 × 480 · 23.976 FPS\nAudio 1 : fra · AAC"))
+        self.assertIn("576p", attrs.features_from_nfo("Video\nFormat : AVC\nWidth : 720 pixels\nHeight : 576 pixels\nScan type : Progressive\nAudio\nFormat : AAC"))
+        self.assertIn("1080p", attrs.features_from_nfo("Video\nWidth : 1 920 pixels\nHeight : 1 080 pixels\nScan type : Progressive"))
+        self.assertNotIn("480p", attrs.features_from_nfo("Audio : 720 × 480\nImage\nWidth : 720\nHeight : 480"))
+
     def test_mediainfo_real_catalog_and_no_subtitles(self):
         groups = [group(11, "codec-video", {101: "x264 / H.264"}),
                   group(12, "codec-audio", {102: "AC3 / DD", 103: "AAC"}, multiple=True),
@@ -117,6 +123,19 @@ class ResolveWithAutoTests(unittest.TestCase):
 
 
 class CreateTests(unittest.TestCase):
+    def test_cancel_creation_without_touching_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "Film.mkv"
+            media.write_bytes(b"a" * 200000)
+            stop = [False]
+            with self.assertRaisesRegex(create.CreateError, "annulée"):
+                create.create_torrent(media, root, "", piece_length=65536,
+                                      progress=lambda *_: stop.__setitem__(0, True), cancelled=lambda: stop[0])
+            self.assertEqual(media.stat().st_size, 200000)
+            self.assertFalse((root / "Film.mkv.torrent").exists())
+            self.assertFalse((root / "Film.mkv.torrent.tmp").exists())
+
     def test_created_torrent_is_valid_and_seeds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

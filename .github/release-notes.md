@@ -1,23 +1,16 @@
-## Veldra Upload 2.1.6 — 6 décembre 2026
+## Veldra Upload 2.1.7 — 6 décembre 2026
 
-### Analyse des médias
-- Correction des correspondances AVC/x264/H.264, HEVC/x265 et AC3/Dolby Digital avec les attributs Veldra.
-- Détection SDR, HDR10, HDR10+ et HLG ; séparation des métadonnées audio et des sous-titres.
-- Conservation des codecs audio multiples et détection de l’absence de pistes de sous-titres intégrées.
-- Meilleure reconnaissance des saisons complètes lorsque TMDB confirme le nombre d’épisodes ; conservation du choix manuel en cas d’incertitude.
+### Analyse et métadonnées
+- Recherche TMDB par titre exact, année et type d’œuvre : une correspondance ambiguë n’est plus sélectionnée automatiquement.
+- Vérification des épisodes réellement présents, y compris la numérotation absolue des anime (E001 à E153), pour reconnaître les saisons et séries complètes.
+- Analyse renforcée des packs et des informations techniques des fichiers vidéo ; récupération des groupes de release depuis les noms de fichiers.
 
-### Dossiers et Seedbox
-- Synchronisation des dossiers d’analyse et de données, avec possibilité de les définir séparément.
-- Détermination automatique du dossier parent de chaque torrent selon sa structure et la taille des fichiers présents, localement ou sur SFTP.
-- Les films isolés, les dossiers et les lots mixtes peuvent utiliser des dossiers d’envoi distincts ; choix manuel toujours disponible.
-- Le dossier d’un ancien envoi n'est plus mémorisé avec la connexion au client BitTorrent.
-
-### NFO et nommage
-- Création et sauvegarde des NFO dans le dossier d’origine, y compris sur la Seedbox.
-- Détection de rapports techniques associés aux fichiers et insertion dans la description.
-- Détection de la catégorie et proposition du titre à partir du véritable fichier vidéo lorsque le nom du torrent est trop court.
-- Harmonisation de `TRUEFRENCH` en `VFF` dans les titres proposés, sans renommer les fichiers ni modifier leur infohash.
+### Création et aperçu des torrents
+- Inventaire et aperçu des fichiers inclus avant création et publication, y compris les sous-dossiers de la seedbox.
+- Annulation de la création locale, SFTP et ruTorrent ; gestion de la fermeture pendant une opération.
+- Exclusion des fichiers .torrent, temporaires et NFO lors de la création ; protection contre les résultats incomplets.
 
 ### Fiabilité
-- Moteur WebView2 conservé, vérifications de données et protections existantes maintenues.
-- Nouveaux tests de régression pour MediaInfo, les saisons, les rapports techniques et les dossiers d’envoi.
+- Détection des dossiers de données et rapports techniques améliorée, sans modifier le contenu des médias.
+- Nouveaux tests de régression sur les séries, les attributs, l’explorateur et les opérations seedbox.
+- Mise à jour automatique depuis GitHub avec vérification SHA-256.

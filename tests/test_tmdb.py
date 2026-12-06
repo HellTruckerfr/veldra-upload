@@ -68,7 +68,7 @@ class KeyTests(unittest.TestCase):
 
 
 FAKE = {
-    "/search/movie": {"results": [{"id": 19995}]},
+    "/search/movie": {"results": [{"id": 19995, "title": "Avatar", "release_date": "2009-12-15"}]},
     "/movie/19995": {
         "id": 19995, "title": "Avatar", "original_title": "Avatar", "release_date": "2009-12-15",
         "overview": "Malgré sa paralysie, Jake Sully est recruté pour une mission sur Pandora.",
@@ -104,6 +104,16 @@ class ApplyTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertIn("Jake Sully", item.description)
         self.assertIn("Avatar (2009)", item.tmdb_note)
         self.assertEqual(calls.count("/search/movie"), 1)
+
+    def test_exact_series_match(self):
+        client = tmdb.TmdbClient("cle-de-test")
+        results = {"results": [
+            {"id": 12971, "name": "Dragon Ball Z", "first_air_date": "1989-04-26"},
+            {"id": 12609, "name": "Dragon Ball", "first_air_date": "1986-02-26"},
+        ]}
+        with patch.object(client, "_get", return_value=results), patch.object(client, "details") as details:
+            client.search(tmdb.ParsedName("Dragon Ball", 1986, "tv"))
+            details.assert_called_once_with("tv", 12609)
 
     def test_user_description_is_kept(self) -> None:
         item = self.item()

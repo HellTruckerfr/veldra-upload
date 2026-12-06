@@ -39,6 +39,41 @@ def remote_path(path: str) -> Optional[str]:
     return path[len(PREFIX):] if is_remote(path) else None
 
 
+def creation_inventory(source: str, method: str, each: bool = False, seedbox=None) -> dict:
+    """Prévisualise le contenu sans calculer les pièces ni créer de fichier."""
+    import veldra_create as creator
+    remote = remote_path(source)
+    if remote is not None:
+        if seedbox is None:
+            raise ValueError("Seedbox déconnectée")
+        with seedbox.lock:
+            session = seedbox.require()
+            info = session.client.lstat(remote)
+            pack = stat.S_ISDIR(info.st_mode)
+            _, files = session.creation_files(remote, pack=pack, include_annexes=method == "rutorrent")
+        entries = [{"path": "/".join(parts) if parts else posixpath.basename(remote), "size": size} for parts, size in files]
+        label = posixpath.basename(remote)
+        count = 1
+    else:
+        path = Path(source)
+        if not source or not path.is_absolute():
+            raise ValueError("Choisissez un dossier ou un fichier absolu.")
+        sources = sorted(p for p in path.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))) if each and path.is_dir() else [path]
+        entries = []
+        for member in sources:
+            files = creator.list_files(member)
+            for _, parts, size in files:
+                relative = [member.name, *parts] if each and member.is_dir() else parts
+                entries.append({"path": "/".join(relative), "size": size})
+                if len(entries) > core.MAX_TORRENT_FILES:
+                    raise ValueError("Inventaire trop volumineux : choisissez un dossier plus petit.")
+        label = path.name
+        count = len(sources)
+    if not entries:
+        raise ValueError("Aucun fichier à inclure.")
+    return {"name": label, "entries": entries, "count": len(entries), "size": sum(e["size"] for e in entries), "torrents": count, "estimated": method == "rutorrent"}
+
+
 def tools_dir(base: Path) -> Path:
     """Dossier des outils Node : embarqué dans l'exécutable, sinon à côté."""
     bundled = Path(getattr(sys, "_MEIPASS", "")) / "preparation"
@@ -214,10 +249,10 @@ class Seedbox:
         return verify
 
     def create_torrent(self, source: str, destination: str, announce: str, pack: bool,
-                       progress: Callable[[int, int], None]) -> str:
+                       progress: Callable[[int, int], None], cancel=None) -> str:
         with self.lock:
             session = self.require()
-            return session.create_torrent(source, destination, announce, pack=pack, progress=progress)
+            return session.create_torrent(source, destination, announce, pack=pack, progress=progress, cancel=cancel)
 
     def save_torrent(self, destination: str, name: str, data: bytes) -> str:
         with self.lock:
@@ -320,6 +355,42 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
     return ""
 
 
+def sample_pack_nfo(meta, data_dir: str, seedbox=None, cancel=None) -> list[str]:
+    """Quelques rapports associés aux épisodes, sans transférer la vidéo."""
+    import veldra_attrs as attrs
+    videos = sorted(core.pack_videos(meta))
+    if not videos or not data_dir:
+        return []
+    indices = sorted({0, len(videos)//4, len(videos)//2, 3*len(videos)//4, len(videos)-1})
+    resolutions = set()
+    remote = remote_path(data_dir)
+    for index in indices:
+        core.seed.check_cancel(cancel)
+        parts = videos[index]
+        prefix = ((meta.root_name,) + parts[:-1]) if meta.multi_file else ()
+        name = parts[-1]
+        for annex in (name + ".MediaInfo.nfo", name + ".nfo", Path(name).stem + ".nfo"):
+            try:
+                if remote is not None:
+                    if seedbox is None:
+                        continue
+                    with seedbox.lock:
+                        session = seedbox.require()
+                        blob = session.read_bounded(remote, prefix + (annex,), core.MAX_NFO_BYTES)
+                    report = blob.decode("utf-8-sig", "replace")
+                else:
+                    report = attrs.read_nfo_text(Path(data_dir).joinpath(*prefix, annex)) if core.is_safe_sidecar(Path(data_dir).joinpath(*prefix, annex), core.MAX_NFO_BYTES) else ""
+                if not report:
+                    continue
+                found = set(attrs.features_from_nfo(report)) & {"480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p"}
+                if len(found) == 1:
+                    resolutions.update(found)
+                    break
+            except (OSError, ValueError, EOFError):
+                continue
+    return ["variable"] if len(resolutions) > 1 else sorted(resolutions)
+
+
 def check_client_profile(profile: dict) -> dict:
     kind = str(profile.get("type") or "")
     if kind not in CLIENT_TYPES:
@@ -359,9 +430,9 @@ def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: 
 
 
 def create_with_rutorrent(profile: dict, source: str, announce: str, progress: Callable[[], None],
-                          *, expected_size: Optional[int] = None) -> bytes:
+                          *, expected_size: Optional[int] = None, cancel=None) -> bytes:
     return rutorrent.create_pack(check_client_profile(profile), source, announce, progress,
-                                 expected_size=expected_size)
+                                 expected_size=expected_size, cancel=cancel)
 
 
 # ---------------------------------------------------------------------------

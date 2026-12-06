@@ -409,6 +409,22 @@ if __name__ == "__main__":
     unittest.main()
 
 class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
+    def test_integral_resolution_with_one_name_without_resolution(self):
+        files = [f"Season 01/Dragon.Ball.E{i:03d}.MULTi.BDRip.REMASTERED.1080p.x264.DTS-LILAS.mkv" for i in range(1, 153)]
+        files.append("Season 01/Dragon.Ball.E153.MULTi.BDRip.mkv")
+        meta = self.make_pack(files, "Dragon Ball")
+        self.assertEqual(core.pack_attribute_hints(meta, meta.name)["resolution"], "1080p")
+        self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 31, 2: 50, 3: 72}, series_ended=True), "Série complète")
+        self.assertNotEqual(core.infer_series_pack(meta, meta.name, {1: 31, 2: 50, 3: 72}, series_ended=False), "Série complète")
+        item = core.PreviewItem(meta.path, meta=meta, title="Dragon Ball", category_slug="series", attribute_labels=["Découpage : Série complète (auto, pack)"])
+        self.assertEqual(core.suggest_veldra_title(item), "Dragon.Ball.INTEGRALE.MULTi.1080p.BDRip.REMASTERED.DTS.x264-LILAS")
+
+    def test_group_and_audio_independent_of_typo_in_resolution(self):
+        files = [f"Season 01/Dragon.Ball.E{i:03d}.MULTI.BDRip.REMASTERED.{('E' if i > 20 else '')}1080p.x264.DTS-LILAS.mkv" for i in range(1, 154)]
+        meta = self.make_pack(files, "Dragon Ball")
+        item = core.PreviewItem(meta.path, meta=meta, title="Dragon Ball", category_slug="series", attribute_labels=["Découpage : Série complète (manuel)", "Résolution : 1080p (auto, NFO)"])
+        self.assertEqual(core.suggest_veldra_title(item), "Dragon.Ball.INTEGRALE.MULTi.1080p.BDRip.REMASTERED.DTS.x264-LILAS")
+
     def make_pack(self, names, title="Malcolm.Life's.Still.Unfair.S01.MULTi.1080p.WEB.H264"):
         info = self.valid_info(name=title.encode(), private=True)
         del info[b"length"]
@@ -427,6 +443,15 @@ class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 13}), "Saison complète")
         self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 14}), "Pack en cours")
         self.assertEqual(core.infer_series_pack(meta, "Test.S01.COMPLETE"), "Saison complète")
+
+    def test_integral_excludes_individual_seasons_and_episodes(self):
+        whole = self.make_pack(["S01/S01E01.mkv", "S02/S02E01.mkv"], "Test")
+        season = self.make_pack(["S01E01.mkv", "S01E02.mkv"], "Test.S01")
+        single = self.make_pack(["S01E01.mkv"], "Test.S01E01")
+        self.assertTrue(core.is_integral_candidate(whole, "Test"))
+        self.assertFalse(core.is_integral_candidate(season, "Test"))
+        self.assertFalse(core.is_integral_candidate(single, "Test", True))
+        self.assertTrue(core.is_integral_candidate(season, "exports", True))
 
     def test_parent_season_and_episode_only(self):
         meta = self.make_pack(["Episode 1.mkv", "Episode 2.mkv", "sample.mkv"])

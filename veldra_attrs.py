@@ -74,7 +74,8 @@ _COMPILED = [(name, re.compile(rf"(?<![a-z0-9])(?:{pattern})(?![a-z0-9])", re.IG
 # Caractéristique → noms de valeurs possibles côté site (normalisés : minuscules,
 # lettres et chiffres seulement). La première valeur qui existe l'emporte.
 VALUE_SYNONYMS: dict[str, list[str]] = {
-    "2160p": ["2160p", "4k", "uhd", "uhd4k", "4kuhd"],
+    "2160p": ["2160p", "4k2160p", "4k", "uhd", "uhd4k", "4kuhd"],
+    "1440p": ["1440p"], "1080i": ["1080i"], "variable": ["variable"],
     "1080p": ["1080p", "fullhd", "fhd", "1080"],
     "720p": ["720p", "hd", "720"],
     "576p": ["576p", "sd", "576"],
@@ -253,6 +254,39 @@ def features_from_mediainfo_json(data: dict) -> list[str]:
 
 def features_from_nfo(text: str) -> list[str]:
     features = features_from_text(text)
+    # Les rapports FFmpeg indiquent « Vidéo : ... 720 × 480 », tandis que
+    # MediaInfo met largeur et hauteur sur deux lignes du bloc Video.
+    dimensions = []
+    for line in text.splitlines():
+        if re.match(r"^\s*vid[ée]o\s*(?:\d+)?\s*:", line, re.I):
+            match = re.search(r"\b(\d{3,4})\s*[×xX]\s*(\d{3,4})\b", line)
+            if match:
+                dimensions.append((int(match[1]), int(match[2]), False))
+    blocks = re.split(r"(?im)^\s*(?=General|Video|Audio|Text|Menu|Image)(?:General|Video|Audio|Text|Menu|Image)(?: #\d+)?\s*$", text)
+    for block in blocks:
+        width = re.search(r"(?im)^\s*(?:Width|Largeur)\s*:\s*([\d \u00a0\u202f]+)", block)
+        height = re.search(r"(?im)^\s*(?:Height|Hauteur)\s*:\s*([\d \u00a0\u202f]+)", block)
+        if width and height and re.search(r"(?im)^\s*(?:Scan type|Display aspect ratio|Chroma subsampling|Format profile)\s*:", block):
+            dimensions.append((int(re.sub(r"\s", "", width[1])), int(re.sub(r"\s", "", height[1])), bool(re.search(r"(?im)^\s*Scan type\s*:\s*Interlaced", block))))
+    resolutions = set()
+    for width, height, interlaced in dimensions:
+        if interlaced and height == 1080:
+            resolutions.add("1080i")
+        elif (width >= 3200 and 1200 <= height <= 2160) or height == 2160:
+            resolutions.add("2160p")
+        elif (width >= 2400 and 800 <= height <= 1440) or height == 1440:
+            resolutions.add("1440p")
+        elif (width >= 1800 and 600 <= height <= 1080) or height == 1080:
+            resolutions.add("1080p")
+        elif (width >= 1200 and 400 <= height <= 720) or height == 720:
+            resolutions.add("720p")
+        elif height == 576:
+            resolutions.add("576p")
+        elif height == 480:
+            resolutions.add("480p")
+    if len(resolutions) == 1:
+        features = [f for f in features if f not in {"480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p"}]
+        features.insert(0, next(iter(resolutions)))
     languages: set[str] = set()
     in_audio = False
     for line in text.splitlines():
