@@ -125,6 +125,22 @@ class Seedbox:
             self.session = None
             self.password = ""
 
+    def save_nfo(self, target: str, data: bytes) -> str:
+        folder, name = posixpath.split(target)
+        if not folder or not sftp.valid_segment(name) or not name.lower().endswith(".nfo"):
+            raise ValueError("Choisissez un nom de fichier .nfo valide.")
+        with self.lock:
+            session = self.require()
+            target = posixpath.join(session.directory(folder), name)
+            with session.client.open(target, "wx") as handle:
+                try:
+                    handle.write(data)
+                    handle.flush()
+                except (OSError, EOFError):
+                    session.client.remove(target)
+                    raise
+        return PREFIX + target
+
     def require(self) -> "sftp.SftpSession":
         if not self.connected:
             raise sftp.SftpError("Seedbox déconnectée : reconnectez-la depuis l'explorateur.")
@@ -244,6 +260,64 @@ def client_folder(data_dir: str, profile: dict) -> str:
     if profile.get("type") == "rutorrent" and account and match and match[1] == account:
         return f"/home/{account}{match[2] or ''}"
     return remote
+
+
+def client_folder_candidates(meta, data_dir: str, relative_parent: tuple[str, ...] = ()) -> list[str]:
+    """Candidats au chemin parent exact attendu par le protocole BitTorrent."""
+    if not data_dir:
+        return []
+    remote = remote_path(data_dir)
+    path = remote if remote is not None else data_dir
+    if remote is not None:
+        root = posixpath.normpath(path)
+        candidates = [posixpath.join(root, *relative_parent), root]
+        parent = posixpath.dirname
+        basename = posixpath.basename
+    else:
+        root = str(Path(path))
+        candidates = [str(Path(root).joinpath(*relative_parent)), root]
+        parent = lambda p: str(Path(p).parent)
+        basename = lambda p: Path(p).name
+    result = []
+    for candidate in candidates:
+        for folder in (candidate, parent(candidate)) if meta.multi_file and basename(candidate) == meta.root_name else (candidate,):
+            value = PREFIX + folder if remote is not None else folder
+            if value not in result:
+                result.append(value)
+    return result
+
+
+def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None) -> str:
+    """Vérifie la disposition et les tailles sans télécharger de données."""
+    for candidate in candidates:
+        core.seed.check_cancel(cancel)
+        remote = remote_path(candidate)
+        try:
+            if remote is not None:
+                if seedbox is None:
+                    continue
+                with seedbox.lock:
+                    session = seedbox.require()
+                    root = session.directory(remote)
+                    for index, (parts, size) in enumerate(meta.files):
+                        core.seed.check_cancel(cancel)
+                        if index not in getattr(meta, "padding_indexes", ()):
+                            session.checked_path(root, (meta.root_name, *parts) if meta.multi_file else (meta.root_name,), expected_size=size)
+            else:
+                root = Path(candidate)
+                if not root.is_absolute():
+                    continue
+                for index, (parts, size) in enumerate(meta.files):
+                    core.seed.check_cancel(cancel)
+                    if index in getattr(meta, "padding_indexes", ()):
+                        continue
+                    path = root.joinpath(meta.root_name, *parts) if meta.multi_file else root / meta.root_name
+                    if not path.is_file() or path.stat().st_size != size:
+                        raise ValueError("données absentes ou incomplètes")
+            return candidate
+        except (OSError, ValueError, EOFError):
+            continue
+    return ""
 
 
 def check_client_profile(profile: dict) -> dict:

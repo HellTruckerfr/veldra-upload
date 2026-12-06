@@ -36,6 +36,7 @@ import re
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -273,6 +274,7 @@ class Backend(QObject):
             "show_hidden": bool(p.get("show_hidden")),
             "folder": p.get("folder") or "",
             "data_dir": data_dir,
+            "data_dir_manual": bool(p.get("data_dir_manual", False)),
             "suggested_data_dir": suggested,
             "csv": p.get("csv") or "",
             "seed_mode": seed_mode if seed_mode in SEED_MODES else "rapide",
@@ -315,7 +317,7 @@ class Backend(QObject):
     @Slot(str, str)
     def setPref(self, key: str, value_json: str) -> None:  # noqa: N802
         allowed = {
-            "fullscreen_on_start", "show_hidden", "folder", "data_dir", "csv", "seed_mode", "tmdb_mode",
+            "fullscreen_on_start", "show_hidden", "folder", "data_dir", "data_dir_manual", "csv", "seed_mode", "tmdb_mode",
             "visibility", "recursive", "limit", "explorer_path", "split", "auto_connect", "check_updates",
             "theme", "pack_kind",
         }
@@ -692,7 +694,7 @@ class Backend(QObject):
         saved = self.prefs.get("client") if isinstance(self.prefs.get("client"), dict) else {}
         return {
             "type": saved.get("type", ""), "address": saved.get("address", ""), "username": saved.get("username", ""),
-            "folder": saved.get("folder", ""), "remember": bool(saved.get("remember")),
+            "folder": "", "remember": bool(saved.get("remember")),
             "has_password": bool(saved.get("remember")) and bool(prefs_store.load_secret("client_password")),
             "types": outils.CLIENT_TYPES,
         }
@@ -910,7 +912,11 @@ class Backend(QObject):
             password = prefs_store.load_secret("client_password")
         profile = {"type": o.get("type"), "address": str(o.get("address") or "").strip(),
                    "username": str(o.get("username") or "").strip(), "password": password}
-        folder = outils.client_folder(str(o.get("folder") or ""), profile)
+        automatic = o.get("automatic", True) is not False
+        folder = "" if automatic else outils.client_folder(str(o.get("folder") or ""), profile)
+        if not automatic and not folder:
+            self.emit("alert", title="Dossier des données", message="Choisissez un dossier pour l'envoi manuel.")
+            return
         try:
             outils.check_client_profile(profile)
         except ValueError as exc:
@@ -918,7 +924,7 @@ class Backend(QObject):
             return
         if o.get("remember"):
             self.prefs["client"] = {"type": profile["type"], "address": profile["address"],
-                                    "username": profile["username"], "folder": str(o.get("folder") or ""), "remember": True}
+                                    "username": profile["username"], "remember": True}
             try:
                 if password:
                     prefs_store.store_secret("client_password", password)
@@ -926,13 +932,13 @@ class Backend(QObject):
                 self.log(f"Mot de passe du client non mémorisé : {exc.__class__.__name__}", "warn")
         else:
             self.prefs["client"] = {"type": profile["type"], "address": profile["address"],
-                                    "username": profile["username"], "folder": str(o.get("folder") or "")}
+                                    "username": profile["username"]}
             prefs_store.delete_secret("client_password")
         self.save_prefs()
         self.tool_busy = "client"
         self._refresh()
         name = outils.CLIENT_TYPES.get(str(profile["type"]), "client")
-        self.log(f"Envoi de {len(items)} torrent(s) à {name} ({folder})…")
+        self.log(f"Envoi de {len(items)} torrent(s) à {name} ({folder or 'dossiers automatiques'})…")
         self.emit("tool_started", tool="client", count=len(items))
         threading.Thread(target=self._client_worker, args=(items, profile, folder, name), daemon=True).start()
 
@@ -942,7 +948,13 @@ class Backend(QObject):
         for index, (item_id, item) in enumerate(items, start=1):
             self.queue.put(("tool_progress", ("client", index, len(items), item.path.name)))
             try:
-                status = outils.send_to_client(base_dir(), item, profile, folder)
+                destination = folder
+                if not destination:
+                    detected = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox)
+                    if not detected:
+                        raise ValueError("dossier automatique introuvable : vérifiez les données ou choisissez un dossier manuel")
+                    destination = outils.client_folder(detected, profile)
+                status = outils.send_to_client(base_dir(), item, profile, destination)
                 done += 1
                 self.queue.put(("log", (f"  {item.path.name} : {status}", "ok")))
             except (ValueError, OSError) as exc:
@@ -971,11 +983,12 @@ class Backend(QObject):
             return
         source = str(o.get("source") or "").strip()
         target = str(o.get("target") or "").strip()
-        if not source or not target or not Path(target).is_absolute():
-            self.emit("alert", title="NFO", message="Choisissez la vidéo et l'emplacement du NFO (chemin complet sur ce PC).")
+        remote_target = outils.remote_path(target)
+        if not source or not target or (remote_target is None and not Path(target).is_absolute()):
+            self.emit("alert", title="NFO", message="Choisissez la vidéo et un emplacement complet pour le NFO.")
             return
-        if outils.is_remote(source) and not self.seedbox.connected:
-            self.emit("alert", title="Seedbox déconnectée", message="Reconnectez la seedbox pour analyser cette vidéo.")
+        if (outils.is_remote(source) or remote_target is not None) and not self.seedbox.connected:
+            self.emit("alert", title="Seedbox déconnectée", message="Reconnectez la seedbox pour accéder à la vidéo ou à la destination.")
             return
         if not outils.is_remote(source) and not Path(source).is_file():
             self.emit("alert", title="Vidéo introuvable", message=source)
@@ -984,14 +997,21 @@ class Backend(QObject):
         self._refresh()
         self.emit("tool_started", tool="nfo", count=1)
         self.log(f"Analyse technique de {source.rsplit('/', 1)[-1]} (FFmpeg)…")
-        threading.Thread(target=self._nfo_worker, args=(source, Path(target)), daemon=True).start()
+        threading.Thread(target=self._nfo_worker, args=(source, target), daemon=True).start()
 
-    def _nfo_worker(self, source: str, target: Path) -> None:
+    def _nfo_worker(self, source: str, target: str) -> None:
         try:
             report = outils.media_report(base_dir(), source, self.seedbox)
-            target.write_text(str(report["description"]), encoding="utf-8")
+            data = str(report["description"]).encode("utf-8")
+            if len(data) > core.MAX_NFO_BYTES:
+                raise ValueError("Le rapport dépasse la taille maximale d’un NFO.")
+            remote_target = outils.remote_path(target)
+            if remote_target is not None:
+                target = self.seedbox.save_nfo(remote_target, data)
+            else:
+                Path(target).write_bytes(data)
             self.queue.put(("tool_done", ("nfo", f"NFO enregistré : {target}", True)))
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, EOFError) as exc:
             self.queue.put(("tool_done", ("nfo", f"NFO non créé : {exc}", False)))
 
     def _remote_create(self, options: dict, announce: str) -> None:
@@ -1060,7 +1080,7 @@ class Backend(QObject):
         self._start_scan(options)
 
     def _start_scan(self, options: dict) -> None:
-        if self.scanning or self.publishing or self.tool_busy:
+        if self._busy():
             return
         folder_text = str(options.get("folder") or "").strip()
         remote_folder = outils.remote_path(folder_text)
@@ -1118,6 +1138,10 @@ class Backend(QObject):
             except OSError as exc:
                 self.log(f"Clé TMDB non mémorisée : {exc.__class__.__name__}", "warn")
             tmdb_client = core.tmdb.TmdbClient(key, self.config.tmdb_language)
+        elif self.config.tmdb_mode == "site" and self.prefs.get("remember_tmdb"):
+            key = prefs_store.load_secret("tmdb_key")
+            if key:
+                tmdb_client = core.tmdb.TmdbClient(key, self.config.tmdb_language)
 
         visibility = str(options.get("visibility") or "all")
         if visibility not in VISIBILITY_LABELS:
@@ -1149,7 +1173,7 @@ class Backend(QObject):
         self.items.clear()
         self.order.clear()
         self.scanning = True
-        self.emit("scan_started", folder=folder_text)
+        self.emit("scan_started", folder=folder_text, data_dir=data_text)
         self.log(f"Analyse de {folder_text} …")
         self._refresh()
         threading.Thread(
@@ -1214,13 +1238,21 @@ class Backend(QObject):
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
                 else:
-                    core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
+                    if self.config.tmdb_mode != "site" or item.category_slug == "series":
+                        core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
                     if item.tmdb_season_counts and not manual:
                         override = core.find_override(relative, overrides)
                         core.validate_preview_category(item, self.config, override, forced, self.catalog,
                                                        pack_kind=pack_kind)
                     core.apply_site_tmdb(item, self.config)
-                    core.apply_seed_check(item, seeding)
+                    current_seeding = seeding
+                    if item.meta is not None:
+                        item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
+                        if item.client_data_dir:
+                            remote = outils.remote_path(item.client_data_dir)
+                            current_seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
+                                                      remote_verify=self.seedbox.verifier(remote, cancel) if remote else None)
+                    core.apply_seed_check(item, current_seeding)
                     self.queue.put(("row", item))
                 if index % 10 == 0 or index == len(files):
                     self.queue.put(("progress", (index, len(files))))
@@ -1229,6 +1261,17 @@ class Backend(QObject):
             self.queue.put(("scan_cancelled", None))
         except Exception as exc:  # noqa: BLE001
             self.queue.put(("scan_cancelled", None) if self.scan_cancel.is_set() else ("scan_fatal", str(exc)))
+
+    def _client_candidates(self, item) -> list[str]:
+        data_dir = str(self.scan_options.get("data_dir") or "")
+        try:
+            relative = item.path.relative_to(self.folder).parent.parts if self.folder else ()
+        except ValueError:
+            relative = ()
+        candidates = outils.client_folder_candidates(item.meta, data_dir, relative)
+        if item.client_data_dir and item.client_data_dir not in candidates:
+            candidates.insert(0, item.client_data_dir)
+        return candidates
 
     # ------------------------------------------------------------------ lignes
 
@@ -1263,6 +1306,7 @@ class Backend(QObject):
             "warning": warning,
             "manual": manual,
             "seed": item.seed_note or "",
+            "client_data_dir": item.client_data_dir,
             "editable": meta is not None,
         }
 
@@ -1458,9 +1502,28 @@ class Backend(QObject):
         default = item.title
         if item.meta and default in (item.meta.name, item.path.stem):
             default = suggested or default
+        description = item.description
+        report_inserted = False
+        report_warning = ""
+        if item.nfo is not None:
+            result = self._technical_report(item, item.nfo)
+            report = result.get("report", "")
+            if report:
+                heading = "## Données techniques"
+                block = report if report.startswith(heading) else heading + "\n" + report
+                intro = description.strip() or result["intro"]
+                proposed = intro if block in intro else "\n\n".join(filter(None, (intro, block)))
+                if len(proposed.encode("utf-16-le")) // 2 <= core.DESCRIPTION_MAX_LENGTH:
+                    description = proposed
+                    report_inserted = True
+                else:
+                    report_warning = "Le rapport détecté dépasse la longueur disponible dans cette description."
+            else:
+                report_warning = result.get("error", "")
         return {
             "id": item_id, "file": item.path.name, "title": default, "suggested": suggested,
-            "description": item.description, "has_nfo": item.nfo is not None,
+            "description": description, "has_nfo": item.nfo is not None,
+            "report_inserted": report_inserted, "report_warning": report_warning,
         }
 
     @Slot(int, result=str)
@@ -1474,6 +1537,10 @@ class Backend(QObject):
             if not chosen:
                 return "{}"
             path = Path(chosen)
+        return json.dumps(self._technical_report(item, path), ensure_ascii=False)
+
+    @staticmethod
+    def _technical_report(item: core.PreviewItem, path: Path) -> dict[str, str]:
         try:
             data = core.read_regular_file(path, core.MAX_NFO_BYTES)
             try:
@@ -1481,17 +1548,16 @@ class Backend(QObject):
             except UnicodeDecodeError:
                 report = data.decode("cp437").strip()
         except (OSError, ValueError):
-            return json.dumps({"error": "Impossible de lire ce rapport technique."})
+            return {"error": "Impossible de lire ce rapport technique."}
         if not report:
-            return json.dumps({"error": "Le rapport technique est vide."})
+            return {"error": "Le rapport technique est vide."}
         source = next((label.removeprefix("Source : ") for label in item.attribute_labels
                        if label.startswith("Source : ")), "")
         source = re.sub(r" \(auto[^)]*\)$", "", source)
         if source:
             report = re.sub(r"(?m)^(Source[ \t]*:[ \t]*)à renseigner[ \t]*(?=\r?$)",
                             lambda match: match[1] + source, report)
-        return json.dumps({"report": report, "intro": item.extra.get("_fallback_description", "")},
-                          ensure_ascii=False)
+        return {"report": report, "intro": item.extra.get("_fallback_description", "")}
 
     @Slot(str, result=str)
     def publishStart(self, drafts_json: str) -> str:  # noqa: N802

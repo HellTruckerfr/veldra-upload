@@ -325,7 +325,7 @@ class SftpSession:
         visited = 0
         total = 0
 
-        def copy(parts: tuple[str, ...], maximum: int) -> Path:
+        def copy(parts: tuple[str, ...], maximum: int, *, local_parts: tuple[str, ...] | None = None) -> Path:
             nonlocal total
             seed.check_cancel(cancel)
             if not all(valid_segment(part, portable=True) for part in parts):
@@ -333,7 +333,7 @@ class SftpSession:
             if maximum > MAX_STAGE_BYTES - total:
                 maximum = MAX_STAGE_BYTES - total
             contents = self.read_bounded(root, parts, maximum)
-            target = destination.joinpath(*parts)
+            target = destination.joinpath(*(local_parts or parts))
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as handle:
                 handle.write(contents)
@@ -359,23 +359,40 @@ class SftpSession:
                     continue
                 target = copy(parts + (entry.filename,), 2 * 1024 * 1024)
                 staged.append(target)
-                if any(annex.filename.lower().endswith(".nfo") for annex in regular):
-                    from veldra_upload import MAX_NFO_BYTES, nfo_candidates, read_torrent
+                from veldra_upload import MAX_NFO_BYTES, nfo_candidates, read_torrent
 
-                    try:
-                        candidates = nfo_candidates(read_torrent(target))
-                    except (OSError, ValueError):
-                        candidates = []
-                    for annex_path in candidates:
-                        if len(annex_path) != 1:
+                try:
+                    candidates = nfo_candidates(read_torrent(target))
+                except (OSError, ValueError):
+                    candidates = [(entry.filename[:-8] + ".nfo",)]
+                for annex_path in candidates:
+                    if not all(valid_segment(part, portable=True) for part in annex_path):
+                        continue
+                    parent = parts + annex_path[:-1]
+                    name = annex_path[-1]
+                    if parent == parts:
+                        matches = [annex.filename for annex in regular
+                                   if annex.filename.casefold() == name.casefold() and annex.st_size <= MAX_NFO_BYTES]
+                        actual_name = name if name in matches else matches[0] if len(matches) == 1 else None
+                        if actual_name is None:
                             continue
-                        name = annex_path[0]
-                        if name in copied:
+                        if actual_name in copied:
                             break
-                        if any(annex.filename == name and annex.st_size <= MAX_NFO_BYTES for annex in regular):
-                            copy(parts + (name,), MAX_NFO_BYTES)
-                            copied.add(name)
-                            break
+                    else:
+                        actual_name = name
+                    try:
+                        self.checked_path(root, parent + (actual_name,))
+                    except (FileNotFoundError, SftpError):
+                        continue
+                    local_parts = parts + annex_path
+                    if not destination.joinpath(*local_parts).exists():
+                        try:
+                            copy(parent + (actual_name,), MAX_NFO_BYTES, local_parts=local_parts)
+                        except (FileNotFoundError, SftpError):
+                            continue
+                    if parent == parts:
+                        copied.add(actual_name)
+                    break
                 stem = entry.filename[:-8]
                 image_pattern = re.compile(re.escape(stem) + r"(?:[-_. ]\(?\d{1,3}\)?)?\.(?:jpg|jpeg|png|gif|webp)", re.I)
                 for annex in regular:

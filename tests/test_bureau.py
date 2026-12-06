@@ -19,6 +19,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import veldra_upload as core
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -280,6 +281,19 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(updated["manual"])
 
         self.assertIn("error", json.loads(backend.publishPrepare()))
+
+    def test_drafts_receive_their_own_reports(self) -> None:
+        backend, _ = self.make_backend()
+        for item_id, title in ((1, "Avatar"), (2, "Avatar The Way of Water")):
+            path = Path(self.tmp.name) / f"{title}.nfo"
+            path.write_text(f"Codec : {title}", encoding="utf-8")
+            backend.items[item_id] = core.PreviewItem(path.with_suffix(".torrent"), title=title, nfo=path)
+        backend.items[3] = core.PreviewItem(Path("sans-rapport.torrent"), title="Sans rapport")
+        first, second, missing = (backend._publish_draft(i) for i in (1, 2, 3))
+        self.assertEqual(first["description"], "## Données techniques\nCodec : Avatar")
+        self.assertEqual(second["description"], "## Données techniques\nCodec : Avatar The Way of Water")
+        self.assertTrue(first["report_inserted"] and second["report_inserted"])
+        self.assertFalse(missing["report_inserted"])
 
     def test_preferences_of_version_1_are_migrated(self) -> None:
         import veldra_prefs

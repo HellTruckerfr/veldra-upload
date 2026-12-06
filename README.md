@@ -13,6 +13,11 @@ catégorie, attributs, description, NFO et captures.
   puis la publication à gauche et un explorateur de fichiers à droite.
   **Ligne de commande** pour les scripts.
 - **Mise à jour** depuis GitHub, avec votre accord et vérification SHA-256.
+- **Analyse des médias** : MediaInfo (si installé), détection des codecs,
+  de la plage dynamique, des pistes audio et des sous-titres ; rapports NFO
+  associés automatiquement, y compris sur une Seedbox SFTP.
+- **Envoi au client** : détection du dossier de données propre à chaque
+  torrent, avec possibilité de choisir un chemin manuellement.
 - **Reprise** : un import interrompu reprend là où il s'était arrêté, sans
   publier deux fois.
 - Ligne de commande : Python 3.9+ et sa bibliothèque standard uniquement.

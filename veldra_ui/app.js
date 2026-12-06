@@ -295,9 +295,9 @@ function siteAddressModal() {
 function wireDesk() {
     $("#pick-folder").addEventListener("click", async () => {
         const chosen = await call("pickFolder", "Dossier contenant les fichiers .torrent", S.folder || "");
-        if (chosen) setFolder(chosen, true);
+        if (chosen) { setFolder(chosen, true); await openDir(chosen); }
     });
-    $("#scan").addEventListener("click", startScan);
+    $("#scan").addEventListener("click", () => startScan(ui.explorer.path || S.folder));
     $("#open-options").addEventListener("click", optionsModal);
     $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
         $$(".tab").forEach((t) => t.classList.toggle("is-on", t === tab));
@@ -344,7 +344,9 @@ function wireDesk() {
         drop.classList.remove("is-over");
         const payload = parse(e.dataTransfer.getData("text/x-veldra-path"));
         if (!payload.path) return;
-        setFolder(payload.dir ? payload.path : parentOf(payload.path), true);
+        const folder = payload.dir ? payload.path : parentOf(payload.path);
+        setFolder(folder, true);
+        if (folder !== ui.explorer.path) openDir(folder);
     });
 
     const splitter = $("#splitter"), split = $("#split");
@@ -391,13 +393,14 @@ function scanOptions() {
     };
 }
 
-function startScan() {
-    if (!S.folder) { toast("Choisissez d'abord le dossier qui contient vos .torrent.", "warn"); return; }
-    if ((isRemote(S.folder) || isRemote(S.data_dir)) && !S.seedbox?.connected) {
+function startScan(folder = S.folder) {
+    if (!folder) { toast("Choisissez d'abord le dossier qui contient vos .torrent.", "warn"); return; }
+    const dataFolder = S.data_dir_manual ? S.data_dir : folder;
+    if ((isRemote(folder) || isRemote(dataFolder)) && !S.seedbox?.connected) {
         toast("Ce dossier est sur la seedbox : connectez-la d'abord.", "warn", [["Connecter", () => seedboxModal()]]);
         return;
     }
-    send("startScan", JSON.stringify(scanOptions()));
+    send("startScan", JSON.stringify({ ...scanOptions(), folder, data_dir: dataFolder }));
     S.tmdb_key_input = "";
 }
 
@@ -583,7 +586,9 @@ async function publish() {
                     </div>
                     <label class="field__label" for="publish-desc-${draft.id}">Description sur Veldra</label>
                     <textarea class="input" id="publish-desc-${draft.id}" rows="5" maxlength="${p.description_max}" placeholder="Description complétée par le site si TMDB est activé">${esc(draft.description)}</textarea>
-                    <button type="button" class="btn btn--ghost btn--sm" data-report-id="${draft.id}">${draft.has_nfo ? "Insérer le NFO et les données techniques" : "Ajouter un rapport technique…"}</button>
+                    ${draft.report_inserted ? '<p class="field__help">Rapport technique inséré automatiquement.</p>' : ''}
+                    ${draft.report_warning ? `<p class="field__help">${esc(draft.report_warning)}</p>` : ''}
+                    <button type="button" class="btn btn--ghost btn--sm" data-report-id="${draft.id}">${draft.has_nfo ? "Insérer le rapport détecté" : "Importer un rapport technique…"}</button>
                 </div>`).join("")}
             <p class="form-error" id="publish-error" hidden></p>`,
         actions: [["Annuler"], [`Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""}`, async () => {
@@ -655,8 +660,9 @@ async function optionsModal() {
         title: "Réglages de l'analyse",
         body: `
         <label class="field"><span class="field__label">Dossier des données (celui où votre client torrent a les fichiers)</span>
-            <span class="inline-pick"><input class="input" id="o-data" value="${esc(S.data_dir)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="o-data-pick">Choisir…</button><button type="button" class="btn btn--ghost btn--sm" id="o-data-remote">${icon("server")}Seedbox…</button></span>
+            <span class="inline-pick"><input class="input" id="o-data" value="${esc(S.data_dir_manual ? S.data_dir : S.folder || S.data_dir)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="o-data-pick">Choisir…</button><button type="button" class="btn btn--ghost btn--sm" id="o-data-remote">${icon("server")}Seedbox…</button></span>
             <span class="field__help">Sert à vérifier que vous partagez bien chaque torrent avant de le publier. ${suggestion}</span></label>
+        <label class="check"><input type="checkbox" id="o-data-manual"${S.data_dir_manual ? " checked" : ""}><span>Utiliser un dossier des données différent</span></label>
         <div class="grid2">
             <label class="field"><span class="field__label">Vérification du seed</span><select class="input" id="o-seed">${seeds}</select></label>
             <label class="field"><span class="field__label">Type de torrents</span><select class="input" id="o-vis">${vis}</select></label>
@@ -679,7 +685,8 @@ async function optionsModal() {
             <label class="switch"><input type="checkbox" id="o-rec"${S.recursive ? " checked" : ""}><i></i></label></div>`,
         actions: [["Annuler"], ["Enregistrer", () => {
             const values = {
-                data_dir: $("#o-data").value.trim(), seed_mode: $("#o-seed").value, visibility: $("#o-vis").value,
+                data_dir: $("#o-data-manual").checked ? $("#o-data").value.trim() : S.folder,
+                data_dir_manual: $("#o-data-manual").checked, seed_mode: $("#o-seed").value, visibility: $("#o-vis").value,
                 tmdb_mode: $("#o-tmdb").value, csv: $("#o-csv").value.trim(), recursive: $("#o-rec").checked,
                 limit: Math.max(0, parseInt($("#o-limit").value, 10) || 0), pack_kind: $("#o-pack").value,
             };
@@ -694,16 +701,17 @@ async function optionsModal() {
     const sync = () => { $("#o-tmdb-key", m).hidden = $("#o-tmdb", m).value !== "own"; $("#o-tmdb-help", m).textContent = helps[$("#o-tmdb", m).value] || ""; };
     $("#o-tmdb", m).addEventListener("change", sync);
     sync();
-    $("#o-data-pick", m).onclick = async () => { const c = await call("pickFolder", "Dossier des données téléchargées", $("#o-data").value); if (c) $("#o-data").value = c; };
-    $("#o-data-remote", m).onclick = async () => { const c = await pickRemote("Seedbox : dossier des données à seeder", isRemote($("#o-data").value) ? $("#o-data").value : ""); if (c) $("#o-data").value = c; };
+    $("#o-data", m).addEventListener("input", () => { $("#o-data-manual", m).checked = true; });
+    $("#o-data-pick", m).onclick = async () => { const c = await call("pickFolder", "Dossier des données téléchargées", $("#o-data").value); if (c) { $("#o-data").value = c; $("#o-data-manual").checked = true; } };
+    $("#o-data-remote", m).onclick = async () => { const c = await pickRemote("Seedbox : dossier des données à seeder", isRemote($("#o-data").value) ? $("#o-data").value : ""); if (c) { $("#o-data").value = c; $("#o-data-manual").checked = true; } };
     $("#o-csv-pick", m).onclick = async () => { const c = await call("pickFile", "CSV de réglages", "CSV (*.csv);;Tous les fichiers (*)"); if (c) $("#o-csv").value = c; };
     const sug = $("#o-suggest", m);
-    if (sug) sug.onclick = () => { $("#o-data").value = S.suggested_data_dir; sug.remove(); };
+    if (sug) sug.onclick = () => { $("#o-data").value = S.suggested_data_dir; $("#o-data-manual").checked = true; sug.remove(); };
 }
 
 /* ------------------------------------------------------------- Création */
 
-function createModal({ source = "", each = false }) {
+function createModal({ source = "", each = false, output = "" }) {
     if (ui.status.creating) { toast("Une création est déjà en cours.", "warn"); return; }
     const remote = isRemote(source);
     const sb = S.seedbox || {};
@@ -720,7 +728,7 @@ function createModal({ source = "", each = false }) {
             <button type="button" class="btn btn--ghost btn--sm" id="c-file">Fichier…</button><button type="button" class="btn btn--ghost btn--sm" id="c-dir">Dossier…</button></span></label>
         <label class="check" id="c-each-row"><input type="checkbox" id="c-each"${each ? " checked" : ""}><span>Un .torrent pour chaque fichier ou sous-dossier de ce dossier</span></label>
         <label class="field"><span class="field__label">Enregistrer les .torrent dans</span>
-            <span class="inline-pick"><input class="input" id="c-out" value="${esc(remote ? parentOf(source) : (isRemote(S.folder) ? "" : S.folder || ""))}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="c-out-pick">Choisir…</button></span></label>
+            <span class="inline-pick"><input class="input" id="c-out" value="${esc(output || (remote ? parentOf(source) : (isRemote(S.folder) ? "" : S.folder || "")))}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="c-out-pick">Choisir…</button></span></label>
         <label class="check" id="c-private-row"><input type="checkbox" id="c-private" checked><span>Torrent privé (recommandé pour Veldra)</span></label>
         <div id="c-announce-row" hidden><label class="field"><span class="field__label">Adresse d'annonce (vous n'êtes pas connecté)</span><input class="input" id="c-announce" type="password" spellcheck="false" placeholder="https://…/announce"></label></div>
         <p id="c-announce-note">${ui.connected ? "Adresse d'annonce : celle de votre compte (elle n'est jamais affichée)." : "Vous n'êtes pas connecté : le .torrent n'aura pas d'adresse d'annonce."}</p>
@@ -909,7 +917,7 @@ function clientModal(onlyId) {
     if (!readable.length) { toast("Analysez d'abord un dossier de .torrent.", "warn"); return; }
     const c = S.client || {};
     const types = Object.entries(c.types || {}).map(([k, v]) => `<option value="${k}"${k === (c.type || "qbittorrent") ? " selected" : ""}>${esc(v)}</option>`).join("");
-    const data = c.folder || S.data_dir || "";
+    const data = S.data_dir || "";
     const m = modal({
         wide: true,
         title: "Envoyer au client BitTorrent",
@@ -927,6 +935,7 @@ function clientModal(onlyId) {
             <label class="field"><span class="field__label">Identifiant</span><input class="input" id="k-user" value="${esc(c.username || "")}" spellcheck="false"></label>
             <label class="field"><span class="field__label">Mot de passe</span><input class="input" id="k-pass" type="password" placeholder="${c.has_password ? "Mot de passe mémorisé" : ""}"></label>
         </div>
+        <label class="check"><input type="checkbox" id="k-auto" checked><span>Détecter automatiquement le dossier de chaque torrent</span></label>
         <label class="field"><span class="field__label">Dossier des données, tel que le client le voit</span>
             <span class="inline-pick"><input class="input" id="k-folder" value="${esc(data)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="k-pick">Ce PC…</button><button type="button" class="btn btn--ghost btn--sm" id="k-remote">${icon("server")}Seedbox…</button></span>
             <span class="field__help">ruTorrent : copiez l'adresse de ruTorrent depuis votre navigateur. Un chemin de la seedbox est converti pour le client.</span></label>
@@ -940,7 +949,7 @@ function clientModal(onlyId) {
                 if (!ids.length) { toast("Aucun torrent prêt : choisissez « Tous les lisibles ».", "warn"); return false; }
                 send("clientSend", JSON.stringify({
                     ids, type: $("#k-type", m).value, address: $("#k-addr", m).value.trim(), username: $("#k-user", m).value.trim(),
-                    password: $("#k-pass", m).value, folder: $("#k-folder", m).value.trim(), remember: $("#k-remember", m).checked,
+                    password: $("#k-pass", m).value, folder: $("#k-folder", m).value.trim(), automatic: $("#k-auto", m).checked, remember: $("#k-remember", m).checked,
                 }));
                 return false;
             }, "primary"],
@@ -948,7 +957,21 @@ function clientModal(onlyId) {
     });
     m.dataset.kind = "client";
     let scope = selected != null && onlyId != null ? "one" : "ready";
-    const syncScope = () => $$("#k-scope button", m).forEach((b) => b.classList.toggle("is-on", b.dataset.s === scope));
+    const syncFolder = () => {
+        const automatic = $("#k-auto", m).checked;
+        const field = $("#k-folder", m);
+        field.readOnly = automatic;
+        $("#k-pick", m).disabled = automatic;
+        $("#k-remote", m).disabled = automatic;
+        if (automatic) {
+            const ids = scope === "one" ? [selected] : scope === "ready" ? ready : readable;
+            const folders = new Set(ids.map(id => ui.rows.get(id)?.client_data_dir || ""));
+            field.value = folders.size === 1 ? [...folders][0] : "";
+            field.placeholder = folders.size > 1 ? "Dossier propre à chaque torrent" : "Dossier à vérifier automatiquement";
+        } else if (!field.value) field.value = data;
+    };
+    const syncScope = () => { $$("#k-scope button", m).forEach((b) => b.classList.toggle("is-on", b.dataset.s === scope)); syncFolder(); };
+    $("#k-auto", m).onchange = syncFolder;
     $$("#k-scope button", m).forEach((b) => b.onclick = () => { scope = b.dataset.s; syncScope(); });
     if (!$(`#k-scope [data-s="${scope}"]`, m)) scope = "ready";
     syncScope();
@@ -967,8 +990,8 @@ function nfoModal({ source = "" }) {
         <label class="field"><span class="field__label">Vidéo</span>
             <span class="inline-pick"><input class="input" id="n-src" value="${esc(source)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="n-pick">Ce PC…</button><button type="button" class="btn btn--ghost btn--sm" id="n-remote">${icon("server")}Seedbox…</button></span></label>
         <label class="field"><span class="field__label">Enregistrer le NFO sous</span>
-            <span class="inline-pick"><input class="input" id="n-out" value="" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="n-out-pick">Choisir…</button></span>
-            <span class="field__help">Rangez-le à côté du .torrent, sous le même nom, pour qu'il soit joint automatiquement.</span></label>
+            <span class="inline-pick"><input class="input" id="n-out" value="" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="n-out-pick">Ce PC…</button><button type="button" class="btn btn--ghost btn--sm" id="n-out-remote">${icon("server")}Seedbox…</button></span>
+            <span class="field__help">Par défaut, le rapport est enregistré à côté de la vidéo. Vous pouvez choisir une autre destination.</span></label>
         <div id="n-progress" hidden><div class="bigbar is-busy"><i></i></div><p style="margin-top:8px">Analyse de la vidéo…</p></div>`,
         actions: [["Fermer"], ["Créer le NFO", () => {
             send("nfoCreate", JSON.stringify({ source: $("#n-src", m).value.trim(), target: $("#n-out", m).value.trim() }));
@@ -978,16 +1001,28 @@ function nfoModal({ source = "" }) {
     m.dataset.kind = "nfo";
     const suggest = () => {
         const src = $("#n-src", m).value.trim();
-        if (!src) return;
-        const local = !isRemote(src);
-        const home = (S.places || []).find((p) => p.kind === "home")?.path || "";
-        const localDir = [S.folder, S.explorer_local, S.data_dir, home].find((d) => d && !isRemote(d)) || "";
-        $("#n-out", m).value = local ? src + ".nfo" : `${localDir.replace(/[\\/]+$/, "")}/${name(src)}.nfo`;
+        $("#n-out", m).value = src ? src + ".nfo" : "";
     };
+    $("#n-src", m).addEventListener("change", suggest);
     $("#n-pick", m).onclick = async () => { const x = await call("pickFile", "Vidéo à analyser", "Vidéos (*.mkv *.mp4 *.avi *.m2ts *.ts *.mov *.wmv *.webm);;Tous les fichiers (*)"); if (x) { $("#n-src", m).value = x; suggest(); } };
-    $("#n-remote", m).onclick = async () => { const x = await pickRemote("Seedbox : vidéo à analyser", parentOf($("#n-src", m).value || S.seedbox?.home || ""), true); if (x) { $("#n-src", m).value = x; suggest(); } };
+    $("#n-remote", m).onclick = async () => { const x = await pickRemote("Seedbox : vidéo à analyser", $("#n-src", m).value ? parentOf($("#n-src", m).value) : isRemote(ui.explorer.path) ? ui.explorer.path : S.seedbox?.home || "", true); if (x) { $("#n-src", m).value = x; suggest(); } };
     suggest();
-    $("#n-out-pick", m).onclick = async () => { const x = await call("pickSave", "Enregistrer le NFO", $("#n-out", m).value); if (x) $("#n-out", m).value = x; };
+    $("#n-out-pick", m).onclick = async () => {
+        const output = $("#n-out", m);
+        const x = await call("pickSave", "Enregistrer le NFO", isRemote(output.value) ? name(output.value) : output.value);
+        if (x) output.value = x;
+    };
+    $("#n-out-remote", m).onclick = async () => {
+        if (!S.seedbox?.connected) {
+            alertModal("Seedbox déconnectée", "Connectez la seedbox pour enregistrer le rapport.");
+            return;
+        }
+        const src = $("#n-src", m).value.trim();
+        const output = $("#n-out", m);
+        const start = isRemote(output.value) ? parentOf(output.value) : isRemote(src) ? parentOf(src) : S.seedbox.home;
+        const folder = await pickRemote("Seedbox : dossier où enregistrer le NFO", start);
+        if (folder) output.value = folder.replace(/\/+$/, "") + "/" + (src ? name(src) : "rapport") + ".nfo";
+    };
 }
 
 function toolEvent(e) {
@@ -1173,7 +1208,7 @@ function fileActions() {
     const actions = [];
     const video = (e) => e && !e.dir && e.kind === "video";
     if (!entry) {
-        if (ui.explorer.data?.torrents) actions.push({ label: "Analyser ce dossier", icon: "upload", primary: true, run: () => scanHere(here) });
+        if (here && !ui.explorer.data?.error) actions.push({ label: "Analyser ce dossier", icon: "upload", primary: true, run: () => scanHere(here) });
         if (!remote) actions.push({ label: "Créer un .torrent par élément", icon: "hammer", run: () => createModal({ source: here, each: true }) });
         actions.push({ label: "En faire le dossier des données", icon: "data", run: () => setData(here) });
         if (remote) actions.push({ label: "Déconnecter la seedbox", icon: "x", run: () => send("seedboxDisconnect") });
@@ -1187,7 +1222,8 @@ function fileActions() {
     } else if (entry.kind === "torrent") {
         actions.push({ label: "Analyser son dossier", icon: "upload", primary: true, run: () => scanHere(parentOf(entry.path)) });
     } else {
-        actions.push({ label: `Créer un .torrent ${where}`.trim(), icon: "hammer", primary: true, run: () => createModal({ source: entry.path }) });
+        if (ui.explorer.data?.torrents) actions.push({ label: "Analyser ce dossier", icon: "upload", primary: true, run: () => scanHere(here) });
+        actions.push({ label: `Créer un .torrent ${where}`.trim(), icon: "hammer", primary: !ui.explorer.data?.torrents, run: () => createModal({ source: entry.path }) });
         if (video(entry)) actions.push({ label: "Créer un NFO", icon: "text", run: () => nfoModal({ source: entry.path }) });
     }
     if (!remote) actions.push({ label: `Montrer dans ${fileManagerName()}`, icon: "open", run: () => send("openInSystem", entry.path) });
@@ -1211,8 +1247,7 @@ function renderActions() {
 }
 
 function scanHere(path) {
-    setFolder(path, true);
-    startScan();
+    startScan(path);
 }
 
 function askScanFolder(path) {
@@ -1224,6 +1259,7 @@ function askScanFolder(path) {
 }
 
 function setData(path) {
+    setPref("data_dir_manual", true);
     setPref("data_dir", path, isRemote(path) ? "Dossier des données sur la seedbox : le seed sera vérifié par SFTP." : "Dossier des données enregistré : il sert à vérifier le seed.");
 }
 
@@ -1663,6 +1699,11 @@ function onEvent(e) {
         $("#autoconnect").checked = false;
         break;
     case "scan_started":
+        setFolder(e.folder);
+        S.data_dir = e.data_dir;
+        ui.scanFolder = e.folder;
+        $("#empty-message").textContent = "Analyse en cours…";
+        $("#empty-create").hidden = true;
         ui.rows.clear(); ui.order = []; closeSheet(); renderRows();
         $("#scan-progress").hidden = false;
         $("#scan-progress i").style.width = "4%";
@@ -1672,6 +1713,14 @@ function onEvent(e) {
     case "row_updated": updateRow(e.row); break;
     case "scan_done":
         $("#scan-progress").hidden = true;
+        $("#empty-message").textContent = e.cancelled ? "Analyse arrêtée." : "Aucun résultat pour cette analyse.";
+        if (!e.cancelled && e.total === 0 && ui.scanFolder) {
+            const folder = ui.scanFolder;
+            const name = displayPath(folder).split(/[\\/]/).filter(Boolean).pop() || displayPath(folder);
+            $("#empty-message").textContent = `Aucun .torrent dans « ${name} ».`;
+            $("#empty-create").hidden = false;
+            $("#empty-create").onclick = () => createModal({ source: folder, output: folder });
+        }
         if (e.cancelled) { toast(`Analyse arrêtée : ${e.done} fichier(s) analysé(s).`, "warn"); break; }
         toast(e.ready ? `${e.ready} torrent(s) prêt(s)${e.errors + e.invalid ? `, ${e.errors + e.invalid} à corriger` : ""}.` :
             `Analyse terminée : ${e.done} fichier(s), aucun prêt à publier.`, e.ready ? "ok" : "warn");

@@ -101,6 +101,15 @@ class SftpTests(unittest.TestCase):
             with self.assertRaisesRegex(sftp.SftpError, 'Authentification réussie'):
                 sftp.connect('example.invalid', 22, 'user', 'test-secret', fingerprint)
 
+    def test_stage_matches_nfo_case_on_seedbox(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as target:
+            root = Path(source)
+            (root / "Avatar.mkv.torrent").write_bytes(b"fixture")
+            (root / "AVATAR.MKV.NFO").write_bytes(b"report")
+            session = sftp.SftpSession(Mock(), FakeClient(root))
+            session.stage_torrents("/", Path(target), False)
+            self.assertEqual((Path(target) / "Avatar.mkv.nfo").read_bytes(), b"report")
+
     def test_stage_and_verify(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as target:
             root = Path(source)

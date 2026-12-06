@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.5"
+__version__ = "2.1.6"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1403,6 +1403,20 @@ def resolve_category_id(
                 if found is not None:
                     return found
 
+    if meta is not None:
+        videos = pack_videos(meta)
+        if any(tmdb.parse_release_name(parts[-1]).kind == "tv" for parts in videos):
+            found = catalog.lookup("series")
+            if found is not None:
+                return found
+        if len(videos) == 1 and (
+            parsed.year or tmdb.parse_release_name(videos[0][-1]).year
+            or re.search(r"(?i)\b(?:2160p|1080p|720p|bluray|web[._ -]?dl|web[._ -]?rip|h26[45]|x26[45]|hevc)\b", videos[0][-1])
+        ):
+            found = catalog.lookup("films")
+            if found is not None:
+                return found
+
     if config.default_category:
         found = catalog.lookup(str(config.default_category))
         if found is not None:
@@ -1484,7 +1498,7 @@ def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None) -> str:
             return "Pack en cours"
     if len(seasons) > 1:
         return "Plusieurs saisons"
-    if re.search(r"(?i)\b(?:saison[._ -]+compl[eè]te|complete[._ -]+season)\b", title):
+    if re.search(r"(?i)\b(?:saison[._ -]+(?:\d{1,2}[._ -]+)?compl[eè]te|complete[._ -]+season|S\d{1,2}[._ -]+(?:complete|compl[eè]te))\b", title):
         return "Saison complète"
     return "Pack en cours"
 
@@ -1494,6 +1508,12 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     if item.category_slug not in {"films", "series"}:
         return ""
     original = re.sub(r"(?i)(?:\.(?:torrent|mkv|mp4|avi|m4v|ts|mov|webm))+$", "", item.title.strip())
+    if item.meta is not None and not re.search(r"(?i)\b(?:480p|576p|720p|1080[pi]|1440p|2160p|bluray|web[._ -]?dl|web[._ -]?rip)\b", original):
+        videos = pack_videos(item.meta)
+        if len(videos) == 1:
+            filename = Path(videos[0][-1]).stem
+            if re.search(r"(?i)\b(?:480p|576p|720p|1080[pi]|1440p|2160p|bluray|web[._ -]?dl|web[._ -]?rip)\b", filename):
+                original = filename
     parsed = tmdb.parse_release_name(original)
     title = unicodedata.normalize("NFKD", parsed.query).encode("ascii", "ignore").decode("ascii")
     title = ".".join(re.findall(r"[A-Za-z0-9]+", title))
@@ -1521,11 +1541,12 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         found = re.search(pattern, original, re.IGNORECASE)
         return found[0] if found else ""
 
-    language = token(r"\b(?:MULTi|VF2|FRENCH)[._ -](?:MULTi|VF2|VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
+    language = token(r"\b(?:MULTi|VF2|FRENCH)[._ -](?:MULTi|VF2|TRUEFRENCH|VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
     if language:
         language = re.sub(r"\bMULTI\b", "MULTi", re.sub(r"[._ -]", ".", language.upper()))
     else:
         language = attributes.get("Langue audio", "").split(" (", 1)[0]
+    language = re.sub(r"\bTRUEFRENCH\b", "VFF", language, flags=re.I)
     resolution = token(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b").lower()
     resolution = resolution or attributes.get("Résolution", "").split(" / ")[-1]
     declared_source = token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|Blu[._ -]?Ray(?:[._ -]REMUX)?|BDRip|HDTV|DVDRip|WEB)\b")
@@ -1669,13 +1690,13 @@ def resolve_attributes(
                 return group
         return None
 
-    def add(value_id: int, origin: str) -> None:
+    def add(value_id: int, origin: str, *, same_detection: bool = False) -> None:
         if value_id in ids:
             return
         group = group_of(value_id)
         if origin != "manuel" and group is not None and group.id is not None:
             # Une règle ou la détection ne complète qu'un groupe encore vide.
-            if chosen_by_group.get(group.id) and (not group.multiple or origin != "règle"):
+            if chosen_by_group.get(group.id) and (not group.multiple or (origin != "règle" and not same_detection)):
                 return
         ids.append(value_id)
         suffix = "" if origin == "manuel" else f" ({origin})"
@@ -1770,7 +1791,7 @@ def resolve_attributes(
             if pack_kind and group.slug == "decoupage":
                 continue
             for value_id in auto.by_group.get(group.id, []):
-                add(value_id, f"auto, {auto.sources.get(value_id, 'nom')}")
+                add(value_id, f"auto, {auto.sources.get(value_id, 'nom')}", same_detection=True)
 
     missing: list[str] = []
     for group in groups:
@@ -1965,6 +1986,7 @@ class PreviewItem:
     invalid_format: bool = False
     category_error: Optional[str] = None
     origin_path: Optional[Path] = None
+    client_data_dir: str = ""
 
 
 def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
@@ -1982,9 +2004,9 @@ def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Op
                 sources.append(("MediaInfo", attrs.features_from_mediainfo(video)))
         except OSError:
             pass
-    sources.append(("nom", attrs.features_from_text(f"{item.meta.name} {item.path.stem}")))
     if item.nfo is not None:
         sources.append(("NFO", attrs.features_from_nfo(attrs.read_nfo_text(item.nfo))))
+    sources.append(("nom", attrs.features_from_text(f"{item.meta.name} {item.path.stem}")))
     return attrs.match_groups(category.groups, sources)
 
 

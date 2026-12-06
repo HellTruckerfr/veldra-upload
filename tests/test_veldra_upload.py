@@ -422,6 +422,12 @@ class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 4}), "Saison complète")
         self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 8}), "Pack en cours")
 
+    def test_thirteen_episode_season_requires_confirmation(self):
+        meta = self.make_pack([f"Test.S01E{i:02d}.mkv" for i in range(1, 14)], "Test.S01")
+        self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 13}), "Saison complète")
+        self.assertEqual(core.infer_series_pack(meta, meta.name, {1: 14}), "Pack en cours")
+        self.assertEqual(core.infer_series_pack(meta, "Test.S01.COMPLETE"), "Saison complète")
+
     def test_parent_season_and_episode_only(self):
         meta = self.make_pack(["Episode 1.mkv", "Episode 2.mkv", "sample.mkv"])
         self.assertEqual(core.pack_episode_map(meta), {1: {1, 2}})
@@ -460,3 +466,14 @@ class SuggestedTitleTests(unittest.TestCase):
         item = core.PreviewItem(Path("film.torrent"), category_slug="films",
             title="Film.2018.1080p", attribute_labels=["Source : BluRay (auto, nom)"])
         self.assertEqual(core.suggest_veldra_title(item), "Film.2018.1080p.BluRay")
+
+    def test_short_folder_with_video_release(self):
+        meta = core.TorrentMeta(Path("Anaconda (2025).torrent"), "Anaconda (2025)", "hash", 100, 1, True, None,
+            files=[(("Anaconda.2025.MULTi.TRUEFRENCH.2160p.HDR.DV.WEB-DL.H265-Slay3R.mkv",), 100)],
+            multi_file=True)
+        catalog = core.Catalog()
+        catalog.add(core.Category(1,"films","Films"))
+        catalog.add(core.Category(2,"autres","Autres"))
+        self.assertEqual(core.resolve_category_id(core.Config(), None, None, meta.name, catalog, meta), 1)
+        item = core.PreviewItem(meta.path, meta=meta, title=meta.name, category_slug="films")
+        self.assertEqual(core.suggest_veldra_title(item), "Anaconda.2025.MULTi.VFF.2160p.WEB-DL.HDR.DV.H265-Slay3R")

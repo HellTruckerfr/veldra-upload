@@ -47,7 +47,10 @@ _PATTERNS: list[tuple[str, str]] = [
     ("x265", r"x265|h\.?265|hevc"),
     ("x264", r"x264|h\.?264|avc"),
     ("av1", r"av1"),
-    ("hdr", r"hdr10\+?|hdr"),
+    ("hdr10plus", r"hdr10\+"),
+    ("hdr", r"hdr10(?!\+)|hdr"),
+    ("sdr", r"sdr"),
+    ("hlg", r"hlg"),
     ("dv", r"dolby\s*vision|dovi|dv"),
     ("atmos", r"atmos"),
     ("truehd", r"truehd"),
@@ -84,27 +87,33 @@ VALUE_SYNONYMS: dict[str, list[str]] = {
     "hdlight": ["hdlight", "mhd"],
     "hdtv": ["hdtv", "tv"],
     "dvdrip": ["dvdrip", "dvd"],
-    "x265": ["x265", "hevc", "h265"],
-    "x264": ["x264", "avc", "h264"],
+    "x265": ["x265hevc", "x265", "hevc", "h265"],
+    "x264": ["x264h264", "x264", "avc", "h264"],
     "av1": ["av1"],
-    "hdr": ["hdr", "hdr10", "hdr10plus"],
+    "hdr": ["hdr10", "hdr"],
+    "hdr10plus": ["hdr10plus"],
+    "sdr": ["sdr"],
+    "hlg": ["hlg"],
     "dv": ["dolbyvision", "dv", "dovi"],
     "atmos": ["atmos", "dolbyatmos"],
     "truehd": ["truehd", "dolbytruehd"],
     "dts": ["dts", "dtshd", "dtshdma"],
-    "eac3": ["eac3", "ddp", "ddplus", "dolbydigitalplus"],
-    "ac3": ["ac3", "dd", "dolbydigital"],
+    "eac3": ["eac3ddplus", "eac3dd", "eac3", "ddp", "ddplus", "dolbydigitalplus"],
+    "ac3": ["ac3dd", "ac3", "dd", "dolbydigital"],
     "aac": ["aac"],
     "flac": ["flac"],
     "opus": ["opus"],
     "mp3": ["mp3"],
     "multi": ["multi", "multilangue", "multilangues"],
-    "truefrench": ["truefrench", "vff", "frenchvff"],
-    "vfq": ["vfq", "quebecois"],
+    "truefrench": ["truefrench", "vff", "vfffrance", "frenchvff"],
+    "vfq": ["vfq", "vfqquebec", "quebecois"],
     "vfi": ["vfi"],
-    "french": ["french", "vf", "francais", "vff"],
+    "french": ["french", "vf", "francais", "vff", "vfffrance"],
     "vostfr": ["vostfr", "soustitresfr", "vost"],
     "vo": ["vo", "versionoriginale", "anglais", "english"],
+    "sub_fr": ["francais"], "sub_en": ["anglais"],
+    "sub_other": ["autreslangues"], "sub_none": ["aucun"],
+    "sub_forced": ["forces"], "sub_sdh": ["sdhmalentendants"],
 }
 
 # Une caractéristique plus précise efface une plus générale du même domaine.
@@ -149,7 +158,13 @@ def features_from_mediainfo(path: Path, timeout: float = 30) -> list[str]:
     except (OSError, subprocess.SubprocessError, ValueError):
         return []
 
+    return features_from_mediainfo_json(data)
+
+
+def features_from_mediainfo_json(data: dict) -> list[str]:
     tracks = ((data or {}).get("media") or {}).get("track") or []
+    if not tracks:
+        return []
     found: list[str] = []
     audio_languages: set[str] = set()
     text_languages: set[str] = set()
@@ -177,11 +192,18 @@ def features_from_mediainfo(path: Path, timeout: float = 30) -> list[str]:
                 found.append("x264")
             elif fmt == "av1":
                 found.append("av1")
-            hdr = norm(track.get("HDR_Format") or "")
+            hdr = norm(str(track.get("HDR_Format") or "").replace("+", "plus"))
+            transfer = norm(track.get("transfer_characteristics") or track.get("TransferCharacteristics") or "")
             if "dolbyvision" in hdr:
                 found.append("dv")
-            if "hdr10" in hdr or "smpte" in hdr or ("hdr" in hdr and "dolbyvision" not in hdr):
+            if "hdr10plus" in hdr or "smpte209440" in hdr:
+                found.append("hdr10plus")
+            elif "hdr10" in hdr or "smpte" in hdr or ("hdr" in hdr and "dolbyvision" not in hdr) or "smpte2084" in transfer or transfer == "pq":
                 found.append("hdr")
+            elif "hlg" in transfer or "aribstdb67" in transfer:
+                found.append("hlg")
+            elif not hdr and (transfer in {"bt709", "bt601", "srgb", "bt470bg", "smpte170m", "bt202010", "bt202012"} or (not transfer and fmt == "avc" and str(track.get("BitDepth", "")) == "8")):
+                found.append("sdr")
         elif kind == "Audio":
             commercial = norm(track.get("Format_Commercial_IfAny") or "")
             if "atmos" in commercial or "atmos" in norm(track.get("Format_AdditionalFeatures") or ""):
@@ -193,9 +215,26 @@ def features_from_mediainfo(path: Path, timeout: float = 30) -> list[str]:
             audio_languages.add(norm(track.get("Language") or ""))
         elif kind == "Text":
             text_languages.add(norm(track.get("Language") or ""))
+            if norm(track.get("Forced") or "") in {"yes", "1", "true"}:
+                found.append("sub_forced")
+            if norm(track.get("HearingImpaired") or "") in {"yes", "1", "true"}:
+                found.append("sub_sdh")
 
     audio_languages.discard("")
     french = {"fr", "fre", "fra", "french"}
+    if any(track.get("@type") == "Video" for track in tracks):
+        text_tracks = [track for track in tracks if track.get("@type") == "Text"]
+        if not text_tracks:
+            found.append("sub_none")
+        else:
+            english = {"en", "eng", "english"}
+            if text_languages & french:
+                found.append("sub_fr")
+            if text_languages & english:
+                found.append("sub_en")
+            if text_languages - french - english - {""}:
+                found.append("sub_other")
+        found.append("_subtitle_tracks_known")
     if len(audio_languages) > 1 and audio_languages & french:
         found.append("multi")
     elif audio_languages & french:
@@ -280,13 +319,21 @@ def match_groups(groups: list[Any], features_by_source: list[tuple[str, list[str
             continue
         lookup: dict[str, int] = {}
         for value_id, (slug, name) in group.values.items():
-            for key in (norm(slug), norm(name)):
+            for key in (norm(slug), norm(name.replace("+", "plus"))):
                 if key and key not in lookup:
                     lookup[key] = value_id
 
         chosen: list[int] = []
+        subtitle_group = norm(group.slug) in {"soustitres", "subtitle", "subtitles"}
+        audio_language_group = norm(group.slug) in {"langueaudio", "langue", "audiolanguage"}
         for origin, features in features_by_source:
             for feature in features:
+                if subtitle_group and not feature.startswith("sub_"):
+                    continue
+                if not subtitle_group and feature.startswith("sub_"):
+                    continue
+                if feature.startswith("_"):
+                    continue
                 for candidate in VALUE_SYNONYMS.get(feature, [feature]):
                     value_id = lookup.get(candidate)
                     if value_id is not None:
@@ -294,7 +341,9 @@ def match_groups(groups: list[Any], features_by_source: list[tuple[str, list[str
                             chosen.append(value_id)
                             detection.sources.setdefault(value_id, origin)
                         break
-            if chosen and not group.multiple:
+            if subtitle_group and "_subtitle_tracks_known" in features:
+                break
+            if chosen and (not group.multiple or (origin == "MediaInfo" and not audio_language_group)):
                 break
         if chosen:
             detection.by_group[group.id] = chosen if group.multiple else chosen[:1]

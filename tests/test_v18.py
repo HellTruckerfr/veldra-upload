@@ -38,6 +38,38 @@ GROUPS = [
 
 
 class FeatureTests(unittest.TestCase):
+    def test_mediainfo_real_catalog_and_no_subtitles(self):
+        groups = [group(11, "codec-video", {101: "x264 / H.264"}),
+                  group(12, "codec-audio", {102: "AC3 / DD", 103: "AAC"}, multiple=True),
+                  group(13, "dynamique", {104: "SDR", 105: "HDR10"}, multiple=True),
+                  group(14, "langue-audio", {106: "VFF (France)"}, multiple=True),
+                  group(15, "sous-titres", {107: "Français", 108: "Aucun"}, multiple=True)]
+        features = attrs.features_from_mediainfo_json({"media": {"track": [
+            {"@type": "Video", "Format": "AVC", "Height": "1080", "BitDepth": "8"},
+            {"@type": "Audio", "Format": "AC-3", "Language": "fr"},
+            {"@type": "Audio", "Format": "AAC", "Language": "fr"},
+        ]}})
+        detection = attrs.match_groups(groups, [("MediaInfo", features), ("nom", ["french", "hdr", "vostfr"])])
+        self.assertEqual(detection.by_group, {11: [101], 12: [102, 103], 13: [104], 14: [106], 15: [108]})
+        catalog = core.Catalog(has_attribute_info=True)
+        catalog.add(core.Category(1, "films", "Films", groups=groups))
+        ids, _ = core.resolve_attributes(core.Config(), None, "Film", 1, catalog, auto=detection)
+        self.assertEqual(set(ids), {101, 102, 103, 104, 106, 108})
+
+    def test_mediainfo_subtitles_and_hdr10plus_are_separate(self):
+        groups = [group(1, "langue-audio", {11: "VO", 12: "VFF (France)", 13: "VOSTFR"}, multiple=True),
+                  group(2, "sous-titres", {21: "Français", 22: "Aucun", 23: "Forcés"}, multiple=True),
+                  group(3, "dynamique", {31: "HDR10", 32: "HDR10+", 33: "SDR"}, multiple=True)]
+        features = attrs.features_from_mediainfo_json({"media": {"track": [
+            {"@type": "Video", "Format": "HEVC", "HDR_Format": "HDR10+"},
+            {"@type": "Audio", "Format": "AC-3", "Language": "en"},
+            {"@type": "Text", "Language": "fr", "Forced": "Yes"},
+        ]}})
+        detection = attrs.match_groups(groups, [("MediaInfo", features)])
+        self.assertEqual(set(detection.by_group[2]), {21, 23})
+        self.assertEqual(detection.by_group[3], [32])
+        self.assertNotIn(12, detection.by_group[1])
+
     def test_release_name(self) -> None:
         found = attrs.features_from_text("Un.Film.2025.MULTi.TRUEFRENCH.1080p.WEB-DL.x265-GRP")
         for expected in ("1080p", "webdl", "x265", "multi", "truefrench"):
