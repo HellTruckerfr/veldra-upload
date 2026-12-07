@@ -1,4 +1,4 @@
-## Veldra Upload 2.1.9
+## Veldra Upload 2.1.10
 
-- **Générer le rapport technique** apparaît avant la publication si aucun NFO n’est détecté.
-- Veldra Upload analyse la vidéo sur le PC ou la seedbox et joint le rapport à la fiche technique lors de la publication.
+- La mise à jour intégrée accepte les liens officiels GitHub quelle que soit la casse du propriétaire et du dépôt. Les vérifications HTTPS, du chemin du fichier et de l’empreinte SHA‑256 restent actives.
+- Si votre version affiche « Fichier de mise à jour hors du dépôt autorisé », téléchargez et installez cette version manuellement une fois. Les mises à jour suivantes pourront passer par l’application.

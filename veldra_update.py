@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-REPOSITORY = "Veldra-opensource/veldra-upload"
+REPOSITORY = "veldra-opensource/veldra-upload"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPOSITORY}/releases/latest"
 CHECKSUMS_NAME = "SHA256SUMS.txt"
@@ -170,8 +170,9 @@ def fetch_latest_release() -> ReleaseInfo:
 
 
 def _check_release_asset(url: str, tag: str, name: str) -> None:
-    expected = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
-    if url != expected:
+    repository = re.escape(REPOSITORY)
+    asset_path = re.escape(f"/releases/download/{tag}/{name}")
+    if not re.fullmatch(rf"https://github\.com/(?ai:{repository}){asset_path}", url):
         raise UpdateError("Fichier de mise à jour hors du dépôt autorisé.")
 
 
