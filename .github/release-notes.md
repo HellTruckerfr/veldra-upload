@@ -1,16 +1,5 @@
-## Veldra Upload 2.1.7 — 6 décembre 2026
+## Veldra Upload 2.1.8
 
-### Analyse et métadonnées
-- Recherche TMDB par titre exact, année et type d’œuvre : une correspondance ambiguë n’est plus sélectionnée automatiquement.
-- Vérification des épisodes réellement présents, y compris la numérotation absolue des anime (E001 à E153), pour reconnaître les saisons et séries complètes.
-- Analyse renforcée des packs et des informations techniques des fichiers vidéo ; récupération des groupes de release depuis les noms de fichiers.
-
-### Création et aperçu des torrents
-- Inventaire et aperçu des fichiers inclus avant création et publication, y compris les sous-dossiers de la seedbox.
-- Annulation de la création locale, SFTP et ruTorrent ; gestion de la fermeture pendant une opération.
-- Exclusion des fichiers .torrent, temporaires et NFO lors de la création ; protection contre les résultats incomplets.
-
-### Fiabilité
-- Détection des dossiers de données et rapports techniques améliorée, sans modifier le contenu des médias.
-- Nouveaux tests de régression sur les séries, les attributs, l’explorateur et les opérations seedbox.
-- Mise à jour automatique depuis GitHub avec vérification SHA-256.
+- Création de torrents de livres audio en lot. Un torrent par dossier de livre, avec l’arborescence Audiobooks/Auteur/Série/Tome, la couverture et le fichier metadata.json lorsqu’ils sont présents.
+- Création sur la seedbox avec qBittorrent lorsque son interface Web prend en charge cette fonction. Possibilité de renseigner le chemin vu par le conteneur Docker.
+- Lancement de l’interface Windows vérifié sur l’exécutable de test. La création distante a été testée avec une interface qBittorrent simulée.

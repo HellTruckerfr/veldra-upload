@@ -25,6 +25,7 @@ import http.cookiejar
 import ipaddress
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -252,7 +253,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class QBittorrent:
-    """Accès minimal en lecture à l'interface Web de qBittorrent."""
+    """Accès à l’interface Web de qBittorrent."""
 
     def __init__(self, url: str, username: str = "", password: str = "", timeout: float = 15) -> None:
         self.url = validate_client_url(url)
@@ -288,6 +289,55 @@ class QBittorrent:
             if status != 200 or payload.strip() != b"Ok.":
                 raise SeedError("qBittorrent : identifiant ou mot de passe refusé")
         self._logged_in = True
+
+    def create_torrent(self, source: str, announce: str, cancel=None) -> bytes:
+        check_cancel(cancel)
+        self.login()
+        base = "/api/v2/torrentcreator/"
+        status, payload = self._call(base + "addTask", {
+            "sourcePath": source,
+            "trackers": urllib.parse.quote(announce, safe=""),
+            "private": "true",
+            "format": "v1",
+            "startSeeding": "false",
+        })
+        if status in {404, 501}:
+            raise SeedError("Cette version de qBittorrent ne propose pas la création via son interface Web.")
+        if status != 200:
+            raise SeedError(f"qBittorrent a refusé la création (HTTP {status}).")
+        task = json.loads(payload)
+        task_id = task.get("taskID") if isinstance(task, dict) else None
+        if not isinstance(task_id, str) or not task_id or len(task_id) > 128:
+            raise SeedError("Identifiant de création qBittorrent invalide.")
+        args = {"taskID": task_id}
+        query = "?" + urllib.parse.urlencode(args)
+        try:
+            deadline = time.monotonic() + 7200
+            while time.monotonic() < deadline:
+                check_cancel(cancel)
+                status, payload = self._call(base + "status" + query)
+                tasks = json.loads(payload) if status == 200 else []
+                if not isinstance(tasks, list) or not tasks or not isinstance(tasks[0], dict) or tasks[0].get("taskID") != task_id:
+                    raise SeedError("Impossible de suivre la création dans qBittorrent.")
+                state = tasks[0].get("status")
+                if state == "Failed":
+                    raise SeedError("Échec du calcul dans qBittorrent. Vérifiez le chemin vu par le client.")
+                if state == "Finished":
+                    status, payload = self._call(base + "torrentFile" + query)
+                    if status != 200 or not payload:
+                        raise SeedError("qBittorrent n’a pas fourni le fichier torrent.")
+                    return payload
+                for _ in range(8):
+                    check_cancel(cancel)
+                    time.sleep(0.25)
+            raise SeedError("Délai de création qBittorrent dépassé.")
+        finally:
+            try:
+                status, _ = self._call(base + "deleteTask", args)
+            except SeedError:
+                status = 0
+            if cancel and cancel() and status not in {200, 204, 404}:
+                raise SeedError("Arrêt qBittorrent non confirmé. Vérifiez l’interface Web.")
 
     def torrent(self, info_hash: str) -> Optional[dict]:
         self.login()

@@ -50,7 +50,7 @@ def creation_inventory(source: str, method: str, each: bool = False, seedbox=Non
             session = seedbox.require()
             info = session.client.lstat(remote)
             pack = stat.S_ISDIR(info.st_mode)
-            _, files = session.creation_files(remote, pack=pack, include_annexes=method == "rutorrent")
+            _, files = session.creation_files(remote, pack=pack, include_annexes=method in {"rutorrent", "qbittorrent"})
         entries = [{"path": "/".join(parts) if parts else posixpath.basename(remote), "size": size} for parts, size in files]
         label = posixpath.basename(remote)
         count = 1
@@ -58,12 +58,14 @@ def creation_inventory(source: str, method: str, each: bool = False, seedbox=Non
         path = Path(source)
         if not source or not path.is_absolute():
             raise ValueError("Choisissez un dossier ou un fichier absolu.")
-        sources = sorted(p for p in path.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))) if each and path.is_dir() else [path]
+        sources = creator.audiobook_folders(path) if method == 'audiobooks' else sorted(p for p in path.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))) if each and path.is_dir() else [path]
         entries = []
         for member in sources:
             files = creator.list_files(member)
             for _, parts, size in files:
-                relative = [member.name, *parts] if each and member.is_dir() else parts
+                relative = [path.name, *member.relative_to(path).parts, *parts] if method == "audiobooks" else (
+                    [member.name, *parts] if each and member.is_dir() else parts
+                )
                 entries.append({"path": "/".join(relative), "size": size})
                 if len(entries) > core.MAX_TORRENT_FILES:
                     raise ValueError("Inventaire trop volumineux : choisissez un dossier plus petit.")
@@ -71,7 +73,7 @@ def creation_inventory(source: str, method: str, each: bool = False, seedbox=Non
         count = len(sources)
     if not entries:
         raise ValueError("Aucun fichier à inclure.")
-    return {"name": label, "entries": entries, "count": len(entries), "size": sum(e["size"] for e in entries), "torrents": count, "estimated": method == "rutorrent"}
+    return {"name": label, "entries": entries, "count": len(entries), "size": sum(e["size"] for e in entries), "torrents": count, "estimated": method in {"rutorrent", "qbittorrent"}}
 
 
 def tools_dir(base: Path) -> Path:

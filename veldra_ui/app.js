@@ -720,7 +720,7 @@ function createModal({ source = "", each = false, output = "", integral = false 
     const remote = isRemote(source);
     const sb = S.seedbox || {};
     const ru = S.client?.type === "rutorrent" && S.client?.has_password;
-    const methods = [["local", "Sur ce PC"], ["seedbox", "Sur la seedbox (SFTP)"], ["rutorrent", "Sur la seedbox avec ruTorrent"]];
+    const methods = [["local", "Sur ce PC"], ["audiobooks", "Livres audio en lot"], ["qbittorrent", "Sur la seedbox avec qBittorrent"], ["seedbox", "Sur la seedbox (SFTP)"], ["rutorrent", "Sur la seedbox avec ruTorrent"]];
     const m = modal({
         wide: true,
         title: "Créer des .torrent",
@@ -736,6 +736,7 @@ function createModal({ source = "", each = false, output = "", integral = false 
             <span class="inline-pick"><input class="input" id="c-out" value="${esc(output || (remote ? parentOf(source) : (isRemote(S.folder) ? "" : S.folder || "")))}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="c-out-pick">Choisir…</button></span></label>
         <label class="check" id="c-private-row"><input type="checkbox" id="c-private" checked><span>Torrent privé (recommandé pour Veldra)</span></label>
         <div id="c-announce-row" hidden><label class="field"><span class="field__label">Adresse d'annonce (vous n'êtes pas connecté)</span><input class="input" id="c-announce" type="password" spellcheck="false" placeholder="https://…/announce"></label></div>
+        <label class="field" id="c-client-source-row" hidden><span class="field__label">Chemin vu par qBittorrent (facultatif, pour Docker)</span><input class="input" id="c-client-source" spellcheck="false" placeholder="/downloads/Livre"></label>
         <p id="c-announce-note">${ui.connected ? "Adresse d'annonce : celle de votre compte (elle n'est jamais affichée)." : "Vous n'êtes pas connecté : le .torrent n'aura pas d'adresse d'annonce."}</p>
         <div id="c-progress" hidden><div class="bigbar"><i id="c-bar"></i></div><p id="c-text" style="margin-top:8px"></p></div>`,
         actions: [["Fermer", () => { if (m._creating) { send("createCancel"); return false; } }], ["Aperçu avant création", () => { go(false); return false; }, "primary"]],
@@ -747,14 +748,18 @@ function createModal({ source = "", each = false, output = "", integral = false 
     let method = remote ? "seedbox" : "local";
     const helps = {
         local: "Les fichiers sont lus sur cet ordinateur.",
+        audiobooks: "Sélectionnez la racine Audiobooks. Un torrent par dossier de livre, avec les chemins auteur et série conservés.",
+        qbittorrent: "Utilise la connexion qBittorrent mémorisée dans Envoyer au client et calcule le torrent sur la seedbox.",
         seedbox: sb.connected ? `Le .torrent est calculé en lisant les fichiers sur ${sb.label} : rien n'est téléchargé.` : "Connectez d'abord la seedbox (explorateur, à droite).",
         rutorrent: ru ? "ruTorrent calcule le .torrent sur la Seedbox pour un fichier ou un dossier." : "Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».",
     };
     const sync = () => {
         $$("#c-method button", m).forEach((b) => b.classList.toggle("is-on", b.dataset.m === method));
         $("#c-method-help", m).textContent = helps[method];
-        const local = method === "local";
-        $("#c-each-row", m).hidden = !local;
+        const local = ["local", "audiobooks"].includes(method);
+        $("#c-each-row", m).hidden = method !== "local";
+        $("#c-client-source-row", m).hidden = method !== "qbittorrent";
+        $("#c-integral", m).closest("label").hidden = method === "audiobooks";
         $("#c-private-row", m).hidden = !local;
         $("#c-announce-row", m).hidden = local || ui.connected;
         $("#c-announce-note", m).hidden = !local && !ui.connected;
@@ -766,9 +771,10 @@ function createModal({ source = "", each = false, output = "", integral = false 
     $$("#c-method button", m).forEach((b) => b.onclick = () => { method = b.dataset.m; sync(); });
     sync();
     const go = async (withoutAnnounce) => {
-        if (method !== "local" && !sb.connected) { seedboxModal(); return; }
+        if (!["local", "audiobooks"].includes(method) && !sb.connected) { seedboxModal(); return; }
         const options = {
             method, source: $("#c-src").value.trim(), each: !m._integral && $("#c-each").checked, output: $("#c-out").value.trim(),
+            client_source: $("#c-client-source", m).value.trim(),
             private: $("#c-private").checked, without_announce: withoutAnnounce, announce: $("#c-announce").value.trim(),
         };
         if (withoutAnnounce) { send("createStart", JSON.stringify(options)); return; }
@@ -783,15 +789,15 @@ function createModal({ source = "", each = false, output = "", integral = false 
     };
     m._go = go;
     $("#c-file", m).onclick = async () => {
-        const c = method === "local" ? await call("pickFile", "Fichier à partager", "") : await pickRemote("Seedbox : fichier à partager", $("#c-src").value, true);
+        const c = ["local", "audiobooks"].includes(method) ? await call("pickFile", "Fichier à partager", "") : await pickRemote("Seedbox : fichier à partager", $("#c-src").value, true);
         if (c) $("#c-src").value = c;
     };
     $("#c-dir", m).onclick = async () => {
-        const c = method === "local" ? await call("pickFolder", "Dossier à partager", $("#c-src").value) : await pickRemote("Seedbox : dossier à partager", $("#c-src").value);
+        const c = ["local", "audiobooks"].includes(method) ? await call("pickFolder", "Dossier à partager", $("#c-src").value) : await pickRemote("Seedbox : dossier à partager", $("#c-src").value);
         if (c) $("#c-src").value = c;
     };
     $("#c-out-pick", m).onclick = async () => {
-        const c = method === "local" ? await call("pickFolder", "Dossier des .torrent", $("#c-out").value) : await pickRemote("Seedbox : où enregistrer le .torrent", $("#c-out").value || parentOf($("#c-src").value || sb.home));
+        const c = ["local", "audiobooks"].includes(method) ? await call("pickFolder", "Dossier des .torrent", $("#c-out").value) : await pickRemote("Seedbox : où enregistrer le .torrent", $("#c-out").value || parentOf($("#c-src").value || sb.home));
         if (c) $("#c-out").value = c;
     };
 }

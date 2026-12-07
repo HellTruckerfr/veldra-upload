@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.7"
+__version__ = "2.1.8"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -2107,7 +2107,16 @@ def build_preview(
     title = ""
     if override:
         title = override.get("title") or override.get("titre") or ""
-    item.title = (title.strip() or meta.name or torrent_path.stem)[:255]
+    book_title = ""
+    if meta.multi_file and re.search(r"-[a-f0-9]{16}$", torrent_path.stem):
+        parents = {parts[:-1] for parts, _ in meta.files if parts and Path(parts[-1]).suffix.lower() in {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}}
+        if len(parents) == 1:
+            parent = next(iter(parents))
+            if parent:
+                digest = hashlib.sha256("/".join(parent).encode()).hexdigest()[:16]
+                if torrent_path.stem == f"{parent[-1][:50]}-{digest}":
+                    book_title = parent[-1]
+    item.title = (title.strip() or book_title or meta.name or torrent_path.stem)[:255]
 
     try:
         item.nfo = find_nfo(meta)

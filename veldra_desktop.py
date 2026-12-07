@@ -1055,14 +1055,15 @@ class Backend(QObject):
                       message="Le contenu et le dossier des .torrent doivent être sur la seedbox.")
             return
         profile = {}
-        if method == "rutorrent":
+        if method in {"rutorrent", "qbittorrent"}:
             saved = self._client_state()
-            if saved["type"] != "rutorrent" or not saved["has_password"]:
-                self.emit("alert", title="Créer avec ruTorrent",
-                          message="Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».")
+            if saved["type"] != method or not saved["has_password"]:
+                self.emit("alert", title="Connexion au client BitTorrent",
+                          message="Mémorisez d'abord la connexion au client choisi dans « Envoyer au client ».")
                 return
-            profile = {"type": "rutorrent", "address": saved["address"], "username": saved["username"],
-                       "password": prefs_store.load_secret("client_password")}
+            profile = {"type": method, "address": saved["address"], "username": saved["username"],
+                       "password": prefs_store.load_secret("client_password"),
+                       "source_path": str(options.get("client_source") or "").strip()}
         self.create_cancel.clear()
         self.creating = True
         self.tool_busy = "create"
@@ -1081,7 +1082,20 @@ class Backend(QObject):
             core.seed.check_cancel(self.create_cancel.is_set)
             size = self.seedbox.creation_source_size(source)
             pack = size is None
-            if method == "rutorrent":
+            if method == "qbittorrent":
+                import tempfile
+                self.queue.put(("create_progress", (1, 1, name + " (calcul par qBittorrent)", 0, 0)))
+                client = core.seed.QBittorrent(profile["address"], profile["username"], profile["password"])
+                data = client.create_torrent(profile.get("source_path") or source, announce, cancel=self.create_cancel.is_set)
+                core.seed.check_cancel(self.create_cancel.is_set)
+                with tempfile.TemporaryDirectory() as folder:
+                    candidate = Path(folder) / "result.torrent"
+                    candidate.write_bytes(data)
+                    meta = core.read_torrent(candidate)
+                    if not meta.private or announce not in meta.announce_urls or meta.root_name != name or (size is not None and meta.size != size):
+                        raise ValueError("Le torrent renvoyé par qBittorrent ne correspond pas à la demande.")
+                target = self.seedbox.save_torrent(destination, name, data)
+            elif method == "rutorrent":
                 self.queue.put(("create_progress", (1, 1, name + " (calcul sur la seedbox par ruTorrent)", 0, 0)))
                 data = outils.create_with_rutorrent(
                     {**profile, "address": profile["address"]}, outils.client_folder(outils.PREFIX + source, profile),
@@ -1805,7 +1819,15 @@ class Backend(QObject):
             self.emit("alert", title="Dossier manquant", message="Choisissez où enregistrer les .torrent.")
             return
         output = Path(output_text)
-        if options.get("each"):
+        library_root = None
+        if options.get("method") == "audiobooks":
+            try:
+                sources = creator.audiobook_folders(source)
+            except (creator.CreateError, OSError) as exc:
+                self.emit("alert", title="Livres audio", message=str(exc))
+                return
+            library_root = source
+        elif options.get("each"):
             if not source.is_dir():
                 self.emit("alert", title="Dossier attendu", message="Cette option demande un dossier.")
                 return
@@ -1821,7 +1843,7 @@ class Backend(QObject):
         self._refresh()
         self.emit("create_started", count=len(sources))
         threading.Thread(
-            target=self._create_worker, args=(sources, output, bool(options.get("private", True)), announce),
+            target=self._create_worker, args=(sources, output, bool(options.get("private", True)), announce, library_root),
             daemon=True,
         ).start()
 
@@ -1831,7 +1853,7 @@ class Backend(QObject):
             self.create_cancel.set()
             self.emit("create_cancelling")
 
-    def _create_worker(self, sources: list[Path], output: Path, private: bool, announce: str) -> None:
+    def _create_worker(self, sources: list[Path], output: Path, private: bool, announce: str, library_root=None) -> None:
         made, errors = [], []
         last = [0.0]
         for index, source in enumerate(sources, start=1):
@@ -1846,12 +1868,12 @@ class Backend(QObject):
 
             try:
                 created = creator.create_torrent(source, output, announce, private=private,
-                                                 progress=progress, cancelled=self.create_cancel.is_set)
+                                                 progress=progress, cancelled=self.create_cancel.is_set, library_root=library_root)
                 made.append(created)
             except (creator.CreateError, OSError) as exc:
                 if not self.create_cancel.is_set():
                     errors.append(f"{source.name} : {exc}")
-        self.queue.put(("create_done", (made, errors, output, sources)))
+        self.queue.put(("create_done", (made, errors, output, sources, library_root)))
 
     # ------------------------------------------------------------ mises à jour
 
@@ -2091,13 +2113,13 @@ class Backend(QObject):
                       percent=int(1000 * done / total) / 10 if total else 0,
                       text=f"{core.human_size(done)} / {core.human_size(total)}")
         elif kind == "create_done":
-            made, errors, output, sources = payload
+            made, errors, output, sources, library_root = payload
             self.creating = False
             for created in made:
                 self.log(f"Créé : {created.path.name} ({core.human_size(created.size)}, {created.pieces} pièces)", "ok")
             for error in errors:
                 self.log(f"Non créé : {error}", "warn")
-            parent = str(sources[0].parent) if sources else ""
+            parent = str(library_root.parent if library_root else sources[0].parent) if sources else ""
             self.emit("create_done", made=len(made), files=[created.path.name for created in made], errors=errors, output=str(output), data_parent=parent, cancelled=self.create_cancel.is_set())
             self._refresh()
         elif kind == "update_result":

@@ -96,6 +96,25 @@ class CreatedTorrent:
     piece_length: int
 
 
+def audiobook_folders(root: Path) -> list[Path]:
+    if not root.is_dir() or root.is_symlink():
+        raise CreateError("Choisissez le dossier racine des livres audio.")
+    folders = []
+    for current, dirs, names in os.walk(root):
+        path = Path(current)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (path / d).is_symlink())
+        if path != root and any(
+            not name.startswith(".") and not (path / name).is_symlink()
+            and Path(name).suffix.lower() in {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}
+            for name in names
+        ):
+            folders.append(path)
+            dirs.clear()
+    if not folders:
+        raise CreateError("Aucun sous-dossier de livre audio détecté.")
+    return folders
+
+
 def create_torrent(
     source: Path,
     destination_dir: Path,
@@ -107,17 +126,26 @@ def create_torrent(
     progress: Optional[Callable[[int, int], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
     overwrite: bool = False,
+    library_root: Optional[Path] = None,
 ) -> CreatedTorrent:
     """Crée `<destination_dir>/<nom>.torrent` et le retourne."""
     source = Path(source)
     files = list_files(source, cancelled)
+    if library_root is not None:
+        relative = source.relative_to(library_root)
+        files = [(path, [*relative.parts, *segments], size) for path, segments, size in files]
+
     total = sum(size for _, _, size in files)
     if total == 0:
         raise CreateError(f"contenu vide : {source.name}")
     piece = piece_length or auto_piece_length(total)
 
     destination_dir.mkdir(parents=True, exist_ok=True)
-    target = destination_dir / f"{source.name}.torrent"
+    name = source.name
+    if library_root is not None:
+        digest = hashlib.sha256(relative.as_posix().encode()).hexdigest()[:16]
+        name = f"{source.name[:50]}-{digest}"
+    target = destination_dir / f"{name}.torrent"
     if target.exists() and not overwrite:
         raise CreateError(f"existe déjà : {target.name}")
 
@@ -142,7 +170,7 @@ def create_torrent(
     if buffer:
         hashes.extend(hashlib.sha1(bytes(buffer)).digest())
 
-    info: dict = {"name": source.name, "piece length": piece, "pieces": bytes(hashes)}
+    info: dict = {"name": library_root.name if library_root else source.name, "piece length": piece, "pieces": bytes(hashes)}
     if source.is_file():
         info["length"] = total
     else:
