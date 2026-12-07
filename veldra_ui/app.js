@@ -591,6 +591,7 @@ async function publish() {
                     <textarea class="input" id="publish-desc-${draft.id}" rows="5" maxlength="${p.description_max}" placeholder="Description complétée par le site si TMDB est activé">${esc(draft.description)}</textarea>
                     ${draft.report_inserted ? '<p class="field__help">Rapport technique inséré automatiquement.</p>' : ''}
                     ${draft.report_warning ? `<p class="field__help">${esc(draft.report_warning)}</p>` : ''}
+                    ${!draft.has_nfo ? `<button type="button" class="btn btn--ghost btn--sm" data-report-id="${draft.id}" data-generate="true">Générer le rapport technique</button>` : ""}
                     <button type="button" class="btn btn--ghost btn--sm" data-report-id="${draft.id}">${draft.has_nfo ? "Insérer le rapport détecté" : "Importer un rapport technique…"}</button>
                 </div>`).join("")}
             <p class="form-error" id="publish-error" hidden></p>`,
@@ -599,7 +600,7 @@ async function publish() {
             button.disabled = true;
             const drafts = Object.fromEntries($$("[data-title-id]", m).map((input) => {
                 const id = input.dataset.titleId;
-                return [id, { title: input.value, description: $(`#publish-desc-${id}`, m).value }];
+                return [id, { title: input.value, description: $(`#publish-desc-${id}`, m).value, generated_report: m._generatedReports?.[id] || "" }];
             }));
             const error = await call("publishStart", JSON.stringify(drafts));
             if (!error) return true;
@@ -619,17 +620,30 @@ async function publish() {
             input.focus();
         };
     });
-    $$("[data-report-id]", m).forEach((button) => {
+    const reportButtons = $$("[data-report-id]", m);
+    reportButtons.forEach((button) => {
         button.onclick = async () => {
             const id = Number(button.dataset.reportId);
             const box = $("#publish-error", m);
             const submit = $(".btn--primary", m);
-            button.disabled = submit.disabled = true;
+            reportButtons.forEach(control => { control.disabled = true; });
+            submit.disabled = true;
             box.hidden = true;
             try {
-                const result = parse(await call("publishTechnicalReport", id));
+                const generated = button.dataset.generate === "true";
+                const result = generated ? await new Promise(resolve => {
+                    const requestId = ++nextDirectoryRequest;
+                    pendingContents.set(requestId, resolve);
+                    send("generateTechnicalReport", requestId, id);
+                }) : parse(await call("publishTechnicalReport", id));
                 if (result.error) { box.textContent = result.error; box.hidden = false; return; }
                 if (!result.report || !m.isConnected) return;
+                if (generated) {
+                    (m._generatedReports ||= {})[id] = result.report;
+                    button.textContent = "Rapport généré";
+                    toast("Le rapport sera joint à la fiche technique.", "ok");
+                    return;
+                }
                 const editor = $(`#publish-desc-${id}`, m);
                 const heading = "## Données techniques";
                 const block = result.report.startsWith(heading) ? result.report : heading + "\n" + result.report;
@@ -644,7 +658,8 @@ async function publish() {
                 editor.value = description;
                 editor.focus();
             } finally {
-                button.disabled = submit.disabled = false;
+                reportButtons.forEach(control => { control.disabled = false; });
+                submit.disabled = false;
             }
         };
     });

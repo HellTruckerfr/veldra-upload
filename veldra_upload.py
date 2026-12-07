@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.8"
+__version__ = "2.1.9"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1008,6 +1008,12 @@ def upload_torrent(
 
         if nfo_path is not None and is_safe_sidecar(nfo_path, MAX_NFO_BYTES):
             files.append(("nfo", nfo_path.name, read_regular_file(nfo_path, MAX_NFO_BYTES), "text/plain"))
+
+        elif isinstance(extra.get("_generated_nfo"), str) and extra["_generated_nfo"]:
+            data = extra["_generated_nfo"].encode("utf-8", "replace")
+            if len(data) > MAX_NFO_BYTES:
+                raise ValueError("Le rapport technique dépasse la taille maximale.")
+            files.append(("nfo", "rapport-technique.nfo", data, "text/plain"))
 
         for screenshot in screenshot_paths:
             if not is_safe_sidecar(screenshot, MAX_SCREENSHOT_BYTES):

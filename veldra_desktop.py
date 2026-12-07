@@ -1612,6 +1612,51 @@ class Backend(QObject):
             path = Path(chosen)
         return json.dumps(self._technical_report(item, path), ensure_ascii=False)
 
+    @Slot(int, int)
+    def generateTechnicalReport(self, request_id: int, item_id: int) -> None:  # noqa: N802
+        item = self.items.get(item_id)
+        if item is None or item.meta is None or not item.client_data_dir:
+            self.emit("content_result", request_id=request_id, data={"error": "Renseignez le dossier des données puis relancez l’analyse."})
+            return
+        if not self.directory_slots.acquire(blocking=False):
+            self.emit("content_result", request_id=request_id, data={"error": "Attendez la fin des lectures en cours."})
+            return
+
+        def worker():
+            try:
+                meta = item.meta
+                candidates = set(core.pack_videos(meta))
+                videos = [(parts, size) for parts, size in meta.files if parts in candidates]
+                if not videos:
+                    raise ValueError("Aucune vidéo exploitable dans ce torrent.")
+                parts, size = max(videos, key=lambda video: video[1])
+                segments = (meta.root_name, *parts) if meta.multi_file else (meta.root_name,)
+                remote = outils.remote_path(item.client_data_dir)
+                if remote is not None:
+                    with self.seedbox.lock:
+                        session = self.seedbox.require()
+                        path = session.checked_path(session.directory(remote), segments, expected_size=size)
+                    source = outils.PREFIX + path
+                else:
+                    root = Path(item.client_data_dir).resolve()
+                    path = root.joinpath(*segments).resolve()
+                    if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size != size:
+                        raise ValueError("La vidéo ne correspond pas au torrent.")
+                    source = str(path)
+                report = str(outils.media_report(base_dir(), source, self.seedbox)["description"]).strip()
+                if not report or len(report.encode("utf-8")) > core.MAX_NFO_BYTES:
+                    raise ValueError("Rapport technique vide ou trop volumineux.")
+                data = {"report": report}
+            except (OSError, ValueError, EOFError) as exc:
+                data = {"error": str(exc)}
+            except Exception:
+                data = {"error": "Impossible d’analyser la vidéo."}
+            finally:
+                self.directory_slots.release()
+            self.queue.put(("content_result", (request_id, data)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     @staticmethod
     def _technical_report(item: core.PreviewItem, path: Path) -> dict[str, str]:
         try:
@@ -1671,9 +1716,13 @@ class Backend(QObject):
                 or (not description and not item.extra.get("tmdb_lookup"))
             ):
                 return f"Description invalide pour {item.path.name}. Vérifiez sa longueur."
-            validated[i] = (title.strip(), description)
-        for i, (title, description) in validated.items():
+            generated = draft.get("generated_report", "")
+            if not isinstance(generated, str) or len(generated.encode("utf-8", "replace")) > core.MAX_NFO_BYTES:
+                return "Rapport technique invalide."
+            validated[i] = (title.strip(), description, generated)
+        for i, (title, description, generated) in validated.items():
             item = self.items[i]
+            item.extra["_generated_nfo"] = generated
             if title != item.title or description != item.description:
                 item.title = title
                 item.description = description
