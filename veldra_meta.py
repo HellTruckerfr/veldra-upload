@@ -313,24 +313,38 @@ def _itunes_match(item: dict[str, Any]) -> Optional[MetaMatch]:
 
 
 def itunes_lookup_asin(asin: str) -> Optional[MetaMatch]:
-    """Fiche Audible via l'ASIN, lue chez iTunes (pas de scraping Amazon)."""
+    """Fiche Audible via l'ASIN, lue chez iTunes (pas de scraping Amazon).
+
+    `lookup?id=<ASIN>` renvoie HTTP 400 pour de nombreux ASIN Audible : on
+    retombe alors sur `search?term=<ASIN>&entity=audiobook`, que iTunes accepte
+    et qui renvoie la fiche avec son trackId = l'ASIN.
+    """
     if not re.fullmatch(r"B0[A-Z0-9]{8}", asin.upper()):
         return None
-    url = f"{ITUNES}/lookup?id={urllib.parse.quote(asin.upper())}&entity=audiobook&country=FR"
-    data = _get_json(url)
-    results = data.get("results") if isinstance(data, dict) else None
-    if not isinstance(results, list):
-        return None
-    for item in results:
-        if isinstance(item, dict) and str(item.get("kind") or "") == "audiobook":
-            match = _itunes_match(item)
-            if match:
-                return match
-    for item in results:
-        if isinstance(item, dict):
-            match = _itunes_match(item)
-            if match:
-                return match
+    asin = asin.upper()
+    for url in (
+        f"{ITUNES}/lookup?id={urllib.parse.quote(asin)}&entity=audiobook&country=FR",
+        f"{ITUNES}/search?term={urllib.parse.quote(asin)}&entity=audiobook&country=FR&limit=5",
+    ):
+        try:
+            data = _get_json(url)
+        except MetaError:
+            continue  # ex. HTTP 400 sur lookup : on essaie la recherche par terme
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list):
+            continue
+        for item in results:
+            if isinstance(item, dict) and str(item.get("kind") or "") == "audiobook":
+                match = _itunes_match(item)
+                if match:
+                    match.asin = asin
+                    return match
+        for item in results:
+            if isinstance(item, dict):
+                match = _itunes_match(item)
+                if match and str(item.get("trackId") or "").upper() == asin:
+                    match.asin = asin
+                    return match
     return None
 
 
@@ -508,6 +522,7 @@ def lookup(release_name: str = "", nfo_text: str = "") -> tuple[Optional[MetaMat
     # Le NFO local est la base : une recherche réseau peut viser un homonyme.
     if nfo_match is not None:
         match = nfo_match
+    nfo_asin = asin  # ASIN du NFO (ou du nom de release) : tout résultat réseau doit le partager.
     if asin:
         try:
             network_match = itunes_lookup_asin(asin)
@@ -518,17 +533,37 @@ def lookup(release_name: str = "", nfo_text: str = "") -> tuple[Optional[MetaMat
     if network_match is None and (title or asin):
         # Recherche texte iTunes (audiobook FR) : récupère le résumé quand le
         # lookup par ASIN a échoué ou que le NFO n'avait pas d'ASIN.
+        # AVEC un ASIN connu (NFO) : on n'accepte le résultat que s'il a le même
+        # ASIN — sinon c'est un homonyme (ex. « L'Odyssée » d'Homère).
         query = title if title != release_name else release_name
         try:
-            network_match = itunes_search_audiobook(query, year=None)
+            candidate = itunes_search_audiobook(query, year=None)
         except MetaError:
-            network_match = None
+            candidate = None
+        if candidate is not None:
+            if nfo_asin and (candidate.asin or "").upper() != nfo_asin:
+                candidate = None  # homonyme : ASIN différent du NFO
+            else:
+                network_match = candidate
     if network_match is None and (title or isbn):
+        # BnF/Open Library : même garde-fou — avec un ASIN de NFO, on ne prend
+        # une fiche réseau que si son titre ressemble à celui du NFO.
         try:
-            network_match = bnf_lookup(title, isbn=isbn)
+            candidate = bnf_lookup(title, isbn=isbn)
         except MetaError as exc:
+            candidate = None
             if match is None:
                 return None, f"BnF : {exc}"
+        if candidate is not None and nfo_match is not None and nfo_asin:
+            import unicodedata
+            def norm_title(t: str) -> str:
+                t = unicodedata.normalize("NFKD", t.casefold())
+                return re.sub(r"[^a-z0-9]+", " ", t).strip()
+            a, b = norm_title(nfo_match.title), norm_title(candidate.title)
+            words_a = set(a.split())
+            if not (a == b or (words_a and len(words_a & set(b.split())) >= max(1, len(words_a) // 2))):
+                candidate = None  # titres sans rapport : probablement un homonyme
+        network_match = candidate
     if network_match is None and isbn:
         try:
             network_match = openlibrary_lookup_isbn(isbn)
