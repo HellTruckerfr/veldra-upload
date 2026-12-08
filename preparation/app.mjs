@@ -16,6 +16,7 @@ import { inspectMedia, installMediaTool, mediaToolReady } from './media-info.mjs
 import { validateCatalog } from './veldra-catalog.mjs';
 import { createTorrent, fileUnder, hashPieces, parseTorrent, validateAnnounce } from './torrent.mjs';
 import { connectClient } from './clients.mjs';
+import { VIDEO_EXTENSIONS, conflicts, extensionOf, missingFields, parseRelease, proposeName, validateTargetName } from './rename.mjs';
 import { invokeEngine } from './fusion-engine.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -266,6 +267,62 @@ const server = createServer(async (request, response) => {
         return json(response, { accepted: Boolean(current) });
       }
       return json(response, current ? { bytes: current.bytes, stopping: current.controller.signal.aborted } : {});
+    }
+    // Renommage sans PowerShell : propositions calculées à partir du nom
+    // existant, corrigeables une par une, appliquées seulement sur demande.
+    // Seule voie possible sur une seedbox, où aucun script Windows ne tourne.
+    if (route.pathname === '/rename-plan' || route.pathname === '/rename-apply') {
+      if (!source) throw Error('Connectez-vous à la seedbox.');
+      if (!source.rename) throw Error('Ce dossier ne permet pas le renommage.');
+      const { folder, entries } = await openFolder(data.folder, source);
+      const files = entries.filter(entry => entry.isFile() && VIDEO_EXTENSIONS.has(extensionOf(entry.name)));
+      if (route.pathname === '/rename-plan') {
+        const rows = [];
+        for (const file of files) {
+          const fields = parseRelease(file.name);
+          if (!fields) { rows.push({ original: file.name, proposed: '', note: 'Aucun titre reconnu dans le nom.' }); continue; }
+          const missing = missingFields(fields);
+          rows.push({
+            original: file.name,
+            proposed: proposeName(fields),
+            note: missing.length ? 'À compléter à la main : ' + missing.join(', ') + '.' : ''
+          });
+        }
+        return json(response, { folder, rows });
+      }
+      if (!Array.isArray(data.rows) || !data.rows.length) throw Error('Aucun renommage demandé.');
+      const names = files.map(file => file.name);
+      const known = new Set(names);
+      const plan = [];
+      for (const row of data.rows) {
+        const original = String(row?.original ?? '');
+        const target = String(row?.target ?? '');
+        if (!known.has(original)) throw Error('Fichier absent du dossier : ' + original);
+        const invalid = validateTargetName(target, extensionOf(original));
+        if (invalid) throw Error(invalid + ' (' + target + ')');
+        if (target !== original) plan.push({ original, target });
+      }
+      if (!plan.length) throw Error('Les noms proposés sont identiques aux noms actuels.');
+      const blocked = conflicts(plan, names);
+      if (blocked.length) throw Error('Noms en conflit, rien n’a été renommé : ' +
+        blocked.map(item => item.target + ' (' + item.reason + ')').join(', '));
+      let renamed = 0;
+      for (const { original, target } of plan) {
+        const from = source.path.join(folder, original);
+        const to = source.path.join(folder, target);
+        // Jamais d'écrasement : si la destination existe maintenant, on s'arrête.
+        if (await source.lstat(to).then(() => true, () => false)) {
+          throw Error('Le nom « ' + target + ' » existe déjà. ' + renamed + ' fichier(s) renommé(s) avant l’arrêt.');
+        }
+        try { await source.rename(from, to); }
+        catch (error) {
+          throw Error('Renommage interrompu sur « ' + original + ' » : ' + error.message +
+            '. ' + renamed + ' fichier(s) renommé(s).');
+        }
+        renamed++;
+      }
+      lot = undefined;
+      return json(response, { renamed });
     }
     if (route.pathname === '/rename-media') {
       if (process.platform !== 'win32' || source !== localSource) {
