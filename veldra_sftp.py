@@ -568,7 +568,61 @@ class SftpSession:
                 self.client.lstat(posixpath.join(root, meta.root_name))
             except FileNotFoundError:
                 prefix = ()
+        # Le root_name est en nommage scène (« A.B.C-T01 »), le dossier réel peut
+        # avoir des espaces/tirets (« A B - T01 »). Si le chemin exact n'existe pas,
+        # on cherche dans root (et 2 niveaux en dessous) un dossier dont le nom
+        # normalisé correspond.
+        if meta.multi_file and prefix:
+            exact = posixpath.join(root, prefix[0])
+            try:
+                self.client.lstat(exact)
+            except FileNotFoundError:
+                found = self._find_dir_by_norm(root, meta.root_name, depth=3)
+                if found:
+                    return root, tuple(found.split("/"))
+                # Le pack peut être root lui-même (data_dir = dossier du pack)
+                if self._norm_eq(posixpath.basename(root.rstrip("/")), meta.root_name):
+                    return root, ()
         return root, prefix
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        import re as _re
+        import unicodedata
+        text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode("ascii")
+        return _re.sub(r"[^a-z0-9]+", "", text.lower())
+
+    def _norm_eq(self, a: str, b: str) -> bool:
+        na, nb = self._norm(a), self._norm(b)
+        return bool(na) and bool(nb) and (na == nb or na in nb or nb in na)
+
+    def _find_dir_by_norm(self, folder: str, root_name: str, depth: int = 2) -> str:
+        """Premier sous-dossier de `folder` (profondeur max) dont le nom normalisé
+        (sans ponctuation/espaces, casse) est contenu dans celui du root_name."""
+        _norm = self._norm
+        target = _norm(root_name)
+        if not target:
+            return ""
+        try:
+            entries = self.entries(folder)
+        except (OSError, SftpError):
+            return ""
+        dirs = [e for e in entries if stat.S_ISDIR(e.st_mode) and valid_segment(e.filename)]
+        # D'abord on descend (le pack est souvent 1 niveau plus bas que l'auteur) :
+        # on préfère toujours un match trouvé plus profond.
+        if depth > 1:
+            for e in dirs:
+                found = self._find_dir_by_norm(posixpath.join(folder, e.filename), root_name, depth - 1)
+                if found:
+                    return posixpath.join(e.filename, found)
+        # Sinon match à ce niveau : le PLUS LONG nom normalisé contenu dans le
+        # root_name (évite de prendre le dossier auteur au lieu du pack).
+        best, best_len = "", 0
+        for e in dirs:
+            n = _norm(e.filename)
+            if n and n in target and len(n) > best_len:
+                best, best_len = e.filename, len(n)
+        return best
 
     def verify_data(self, meta: Any, folder: str, mode: str, *, cancel=None) -> str:
         if mode == "off":
@@ -598,7 +652,7 @@ class SftpSession:
         except seed.SeedError:
             raise
         except (OSError, SftpError, EOFError) as exc:
-            expected = posixpath.join(folder, meta.root_name)
+            expected = posixpath.join(folder, *prefix) if prefix else folder
             if meta.multi_file and posixpath.basename(folder.rstrip("/")) == meta.root_name:
                 expected = folder
             raise seed.SeedError(

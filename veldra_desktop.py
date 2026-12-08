@@ -1582,21 +1582,23 @@ class Backend(QObject):
                 return index, item, 0
 
             # Analyse en parallèle (4 workers) : les appels réseau (TMDB, iTunes,
-            # BnF) et SFTP ne bloquent plus les uns les autres. L'ordre des
-            # lignes est préservé grâce à l'index.
+            # BnF) et SFTP ne bloquent plus les uns les autres. Les lignes sont
+            # réordonnées par index AVANT d'être émises (pas de clignotement).
             from concurrent.futures import ThreadPoolExecutor
+            results: dict[int, tuple] = {}
             with ThreadPoolExecutor(max_workers=4) as pool:
-                futures = {pool.submit(analyze_one, path, i): i for i, path in enumerate(files, start=1)}
-                done_count = 0
+                futures = [pool.submit(analyze_one, path, i) for i, path in enumerate(files, start=1)]
                 for future in futures:
                     index, item, was_filtered = future.result()
-                    core.seed.check_cancel(cancel)
-                    filtered += was_filtered
-                    if item is not None:
-                        self.queue.put(("row", item))
-                    done_count += 1
-                    if done_count % 10 == 0 or done_count == len(files):
-                        self.queue.put(("progress", (done_count, len(files))))
+                    results[index] = (item, was_filtered)
+            for index in sorted(results):
+                core.seed.check_cancel(cancel)
+                item, was_filtered = results[index]
+                filtered += was_filtered
+                if item is not None:
+                    self.queue.put(("row", item))
+                if index % 10 == 0 or index == len(files):
+                    self.queue.put(("progress", (index, len(files))))
             self.queue.put(("scan_done", (len(files), total, filtered)))
         except core.seed.ScanCancelled:
             self.queue.put(("scan_cancelled", None))

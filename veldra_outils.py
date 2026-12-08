@@ -363,6 +363,47 @@ def client_folder_candidates(meta, data_dir: str, relative_parent: tuple[str, ..
     return result
 
 
+def _norm_name(text: str) -> str:
+    """Nom normalisé (ascii, minuscule, sans ponctuation/espaces) pour comparer un
+    root_name en nommage scène (« A.B.C-T01 ») avec un vrai dossier (« A B - T01 »)."""
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _resolve_pack_dir_local(root: Path, meta) -> Optional[Path]:
+    """Dossier du pack sous `root` : exact d'abord, puis par nom normalisé (2 niveaux)."""
+    if not meta.multi_file:
+        return root if root.is_dir() else None
+    exact = root / meta.root_name
+    if exact.is_dir():
+        return exact
+    target = _norm_name(meta.root_name)
+    if not target:
+        return None
+    try:
+        # On descend jusqu'à 2 niveaux : root, root/*, root/*/*. Le match se fait
+        # sur le PLUS LONG nom normalisé contenu dans le root_name (le pack, pas
+        # son dossier auteur).
+        level1 = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+        level2 = []
+        for d in level1:
+            try:
+                level2 += [p for p in d.iterdir() if p.is_dir() and not p.is_symlink()]
+            except OSError:
+                pass
+        best = None
+        best_len = 0
+        for sub in level1 + level2:
+            n = _norm_name(sub.name)
+            if n and n in target and len(n) > best_len:
+                best = sub
+                best_len = len(n)
+        return best
+    except OSError:
+        return None
+
+
 def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None) -> str:
     """Vérifie la disposition et les tailles sans télécharger de données."""
     for candidate in candidates:
@@ -375,19 +416,35 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
                 with seedbox.lock:
                     session = seedbox.require()
                     root = session.directory(remote)
+                    pack_prefix = (meta.root_name,)
+                    if meta.multi_file:
+                        client = getattr(session, "client", None)
+                        if client is not None:
+                            try:
+                                client.lstat(posixpath.join(root, meta.root_name))
+                            except FileNotFoundError:
+                                finder = getattr(session, "_find_dir_by_norm", None)
+                                found = finder(root, meta.root_name, depth=3) if callable(finder) else ""
+                                if not found:
+                                    raise ValueError("pack introuvable (nom normalisé)")
+                                pack_prefix = tuple(found.split("/"))
+                        # sans client (mock), on laisse checked_path valider le chemin exact
                     for index, (parts, size) in enumerate(meta.files):
                         core.seed.check_cancel(cancel)
                         if index not in getattr(meta, "padding_indexes", ()):
-                            session.checked_path(root, (meta.root_name, *parts) if meta.multi_file else (meta.root_name,), expected_size=size)
+                            session.checked_path(root, pack_prefix + tuple(parts) if meta.multi_file else pack_prefix, expected_size=size)
             else:
                 root = Path(candidate)
                 if not root.is_absolute():
                     continue
+                pack_dir = _resolve_pack_dir_local(root, meta)
+                if pack_dir is None:
+                    raise ValueError("pack introuvable")
                 for index, (parts, size) in enumerate(meta.files):
                     core.seed.check_cancel(cancel)
                     if index in getattr(meta, "padding_indexes", ()):
                         continue
-                    path = root.joinpath(meta.root_name, *parts) if meta.multi_file else root / meta.root_name
+                    path = pack_dir.joinpath(*parts) if meta.multi_file else pack_dir / meta.root_name
                     if not path.is_file() or path.stat().st_size != size:
                         raise ValueError("données absentes ou incomplètes")
             return candidate
