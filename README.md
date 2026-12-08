@@ -328,10 +328,30 @@ fichier auquel il manque un attribut obligatoire est ignoré avec le message
 
 1. colonne `description` du CSV ;
 2. fichier texte voisin `MonFichier.txt` (s'il fait au moins 20 caractères) ;
-3. gabarit `description_template`.
+3. **fiche du .nfo embarqué** (voir « Fiches NFO » ci-dessous) ;
+4. gabarit `description_template`.
 
 Une description du CSV trop courte est **refusée**, pas remplacée en silence :
 le fichier est ignoré avec `description trop courte (CSV)`.
+
+### Fiches NFO (films, séries, livres audio, musique)
+
+Quand un **.nfo** décrit le pack, il devient la base de la description envoyée :
+`Titre`, `Année`, `Auteur(s)`, `Narrateur(s)`, `ASIN`, `Langue`, `Genres`,
+`Durée`, puis le résumé — sans le gabarit « Publication importée… ».
+Trois formes sont reconnues : XML Kodi (`<movie>`, `<episode>`, `<book>`…),
+rapport MediaInfo en texte, et NFO « scène » m4b (titre centré entre des `───`,
+champs `Auteur …… :`, `ASIN :`, `Commentaire :` pour le résumé).
+
+Le .nfo est cherché : à côté du `.torrent`, dans le pack (dossier des
+**Données** renseigné, ou dossier d'origine mémorisé à la création), y
+compris **sur la seedbox** (`sftp:`) où il est téléchargé à la demande.
+
+Le réseau (iTunes via l'ASIN du NFO, BnF, Open Library) ne complète que les
+champs vides (résumé, couverture) et n'est accepté que s'il a **le même ASIN**
+que le NFO — un homonyme (ex. « L'Odyssée » d'Homère) est rejeté.
+Dans la fenêtre, « Corriger » affiche la fiche trouvée (source, champs) avec un
+bouton **« Générer la description depuis la fiche »**.
 
 ### Fichiers joints
 
