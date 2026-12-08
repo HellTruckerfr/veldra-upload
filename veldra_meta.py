@@ -494,6 +494,13 @@ def detect_asin(*texts: str) -> str:
     return ""
 
 
+def _norm_title(t: str) -> str:
+    """Titre normalisé pour comparer des homonymes (accents, casse, ponctuation)."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t.casefold())
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
 def lookup(release_name: str = "", nfo_text: str = "") -> tuple[Optional[MetaMatch], str]:
     """Retourne (fiche, note) selon la priorité NFO > ASIN/iTunes > BnF > Open Library.
 
@@ -523,14 +530,17 @@ def lookup(release_name: str = "", nfo_text: str = "") -> tuple[Optional[MetaMat
     if nfo_match is not None:
         match = nfo_match
     nfo_asin = asin  # ASIN du NFO (ou du nom de release) : tout résultat réseau doit le partager.
-    if asin:
+    # Avec un NFO qui a DÉJÀ un résumé, le réseau ne sert plus à rien (sauf ASIN
+    # identique pour la couverture) : on saute tous les appels réseau.
+    nfo_complete = nfo_match is not None and bool(nfo_match.overview)
+    if asin and not nfo_complete:
         try:
             network_match = itunes_lookup_asin(asin)
         except MetaError:
             network_match = None  # lookup ASIN KO (ex. HTTP 400) → recherche texte
         if network_match:
             network_match.asin = asin
-    if network_match is None and (title or asin):
+    if network_match is None and not nfo_complete and (title or asin):
         # Recherche texte iTunes (audiobook FR) : récupère le résumé quand le
         # lookup par ASIN a échoué ou que le NFO n'avait pas d'ASIN.
         # AVEC un ASIN connu (NFO) : on n'accepte le résultat que s'il a le même
@@ -545,7 +555,7 @@ def lookup(release_name: str = "", nfo_text: str = "") -> tuple[Optional[MetaMat
                 candidate = None  # homonyme : ASIN différent du NFO
             else:
                 network_match = candidate
-    if network_match is None and (title or isbn):
+    if network_match is None and not nfo_complete and (title or isbn):
         # BnF/Open Library : même garde-fou — avec un ASIN de NFO, on ne prend
         # une fiche réseau que si son titre ressemble à celui du NFO.
         try:
@@ -555,16 +565,12 @@ def lookup(release_name: str = "", nfo_text: str = "") -> tuple[Optional[MetaMat
             if match is None:
                 return None, f"BnF : {exc}"
         if candidate is not None and nfo_match is not None and nfo_asin:
-            import unicodedata
-            def norm_title(t: str) -> str:
-                t = unicodedata.normalize("NFKD", t.casefold())
-                return re.sub(r"[^a-z0-9]+", " ", t).strip()
-            a, b = norm_title(nfo_match.title), norm_title(candidate.title)
+            a, b = _norm_title(nfo_match.title), _norm_title(candidate.title)
             words_a = set(a.split())
             if not (a == b or (words_a and len(words_a & set(b.split())) >= max(1, len(words_a) // 2))):
                 candidate = None  # titres sans rapport : probablement un homonyme
         network_match = candidate
-    if network_match is None and isbn:
+    if network_match is None and not nfo_complete and isbn:
         try:
             network_match = openlibrary_lookup_isbn(isbn)
         except MetaError:

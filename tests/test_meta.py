@@ -75,17 +75,30 @@ class HttpTests(unittest.TestCase):
 
 
 class LookupTests(unittest.TestCase):
-    def test_nfo_is_base_network_completes(self):
-        """NFO avec plot = base ; le réseau ne remplit que les champs vides."""
-        with patch.object(meta, "itunes_lookup_asin", return_value=meta.MetaMatch(
-                source="iTunes", title="Homonyme", overview="Résumé iTunes", cover_url="https://x/c.jpg")), \
-             patch.object(meta, "bnf_lookup", return_value=None), \
-             patch.object(meta, "openlibrary_lookup_isbn", return_value=None):
+    def test_nfo_complete_skips_network(self):
+        """NFO avec résumé = fiche complète : aucun appel réseau (perf)."""
+        with patch.object(meta, "itunes_lookup_asin", side_effect=AssertionError("réseau appelé")), \
+             patch.object(meta, "itunes_search_audiobook", side_effect=AssertionError("réseau appelé")), \
+             patch.object(meta, "bnf_lookup", side_effect=AssertionError("réseau appelé")), \
+             patch.object(meta, "openlibrary_lookup_isbn", side_effect=AssertionError("réseau appelé")):
             match, note = meta.lookup("Gamma.212.T01-B0DBJ42BPP", NFO_SAMPLE)
         self.assertEqual(match.source, "NFO")
-        self.assertEqual(match.overview, "Résumé du livre.")  # jamais remplacé
-        self.assertEqual(match.cover_url, "https://x/c.jpg")  # complété par le réseau
+        self.assertEqual(match.overview, "Résumé du livre.")
         self.assertIn("NFO", note)
+
+    def test_nfo_without_overview_calls_network_once(self):
+        """NFO sans résumé : un seul appel réseau (ASIN), complété si même ASIN."""
+        nfo_no_plot = NFO_SAMPLE.replace("<plot><![CDATA[Résumé <b>du</b> livre.]]></plot>", "")
+        with patch.object(meta, "itunes_lookup_asin", return_value=meta.MetaMatch(
+                source="iTunes", title="Séparation", asin="B0DBJ42BPP", overview="Résumé iTunes", cover_url="https://x/c.jpg")) as asin_fn, \
+             patch.object(meta, "itunes_search_audiobook", side_effect=AssertionError("pas de 2e appel")), \
+             patch.object(meta, "bnf_lookup", side_effect=AssertionError("pas de BnF")), \
+             patch.object(meta, "openlibrary_lookup_isbn", side_effect=AssertionError("pas d'OL")):
+            match, note = meta.lookup("Gamma.212.T01-B0DBJ42BPP", nfo_no_plot)
+        asin_fn.assert_called_once_with("B0DBJ42BPP")
+        self.assertEqual(match.source, "NFO")  # le NFO reste la base
+        self.assertEqual(match.overview, "Résumé iTunes")  # champ vide rempli
+        self.assertEqual(match.cover_url, "https://x/c.jpg")
 
     def test_network_only_when_no_nfo(self):
         # Sans NFO et sans ASIN : la recherche texte iTunes prime sur BnF.

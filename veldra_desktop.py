@@ -1492,7 +1492,9 @@ class Backend(QObject):
             self.queue.put(("info", f"{total} fichier(s) .torrent trouvé(s) ; analyse de {len(files)}."))
             self.queue.put(("info", f"Filtre : {core.VISIBILITY_LABELS[visibility]}. Seed : {core._seed_label(seeding)}."))
             filtered = 0
-            for index, torrent_path in enumerate(files, start=1):
+
+            def analyze_one(torrent_path: Path, index: int) -> tuple[int, Optional[core.PreviewItem], int]:
+                """Analyse un .torrent (pool de workers) : renvoie (index, item, filtré)."""
                 core.seed.check_cancel(cancel)
                 try:
                     relative = torrent_path.relative_to(folder)
@@ -1504,10 +1506,9 @@ class Backend(QObject):
                         meta = core.read_torrent(torrent_path)
                         folder_name = (remote_folder or str(folder)).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
                         if not core.is_integral_candidate(meta, folder_name, bool(selected_names)):
-                            filtered += 1
-                            continue
+                            return index, None, 1
                     except (ValueError, OSError):
-                        pass  # présenter les erreurs de lecture habituelles
+                        pass
                 item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog,
                                           pack_kind=pack_kind, origin_path=origin_path)
                 manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
@@ -1517,33 +1518,47 @@ class Backend(QObject):
                     item = core.build_preview(self.config, torrent_path, relative, merged, None, self.catalog,
                                               pack_kind=pack_kind, origin_path=origin_path)
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
-                    filtered += 1
-                else:
-                    if self.config.tmdb_mode != "site" or item.category_slug == "series":
-                        core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
-                    if item.tmdb_season_counts and not manual:
-                        override = core.find_override(relative, overrides)
-                        core.validate_preview_category(item, self.config, override, forced, self.catalog,
-                                                       pack_kind=pack_kind)
-                    core.apply_site_tmdb(item, self.config)
-                    core.apply_meta(item, self.config)
-                    current_seeding = seeding
-                    if item.meta is not None:
-                        item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
-                        if item.client_data_dir:
-                            if (item.category_slug in {"series", "films"} and item.meta.multi_file
-                                    and item.category_error and "Résolution" in item.category_error and not manual):
-                                item.technical_features = outils.sample_pack_nfo(item.meta, item.client_data_dir, self.seedbox, cancel)
-                                if item.technical_features:
-                                    override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
-                                    core.validate_preview_category(item, self.config, override, forced, self.catalog, pack_kind=pack_kind)
-                            remote = outils.remote_path(item.client_data_dir)
-                            current_seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
-                                                      remote_verify=self.seedbox.verifier(remote, cancel) if remote else None)
-                    core.apply_seed_check(item, current_seeding)
-                    self.queue.put(("row", item))
-                if index % 10 == 0 or index == len(files):
-                    self.queue.put(("progress", (index, len(files))))
+                    return index, None, 1
+                if self.config.tmdb_mode != "site" or item.category_slug == "series":
+                    core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
+                if item.tmdb_season_counts and not manual:
+                    override = core.find_override(relative, overrides)
+                    core.validate_preview_category(item, self.config, override, forced, self.catalog,
+                                                   pack_kind=pack_kind)
+                core.apply_site_tmdb(item, self.config)
+                core.apply_meta(item, self.config)
+                current_seeding = seeding
+                if item.meta is not None:
+                    item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
+                    if item.client_data_dir:
+                        if (item.category_slug in {"series", "films"} and item.meta.multi_file
+                                and item.category_error and "Résolution" in item.category_error and not manual):
+                            item.technical_features = outils.sample_pack_nfo(item.meta, item.client_data_dir, self.seedbox, cancel)
+                            if item.technical_features:
+                                override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
+                                core.validate_preview_category(item, self.config, override, forced, self.catalog, pack_kind=pack_kind)
+                        remote = outils.remote_path(item.client_data_dir)
+                        current_seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
+                                                  remote_verify=self.seedbox.verifier(remote, cancel) if remote else None)
+                core.apply_seed_check(item, current_seeding)
+                return index, item, 0
+
+            # Analyse en parallèle (4 workers) : les appels réseau (TMDB, iTunes,
+            # BnF) et SFTP ne bloquent plus les uns les autres. L'ordre des
+            # lignes est préservé grâce à l'index.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {pool.submit(analyze_one, path, i): i for i, path in enumerate(files, start=1)}
+                done_count = 0
+                for future in futures:
+                    index, item, was_filtered = future.result()
+                    core.seed.check_cancel(cancel)
+                    filtered += was_filtered
+                    if item is not None:
+                        self.queue.put(("row", item))
+                    done_count += 1
+                    if done_count % 10 == 0 or done_count == len(files):
+                        self.queue.put(("progress", (done_count, len(files))))
             self.queue.put(("scan_done", (len(files), total, filtered)))
         except core.seed.ScanCancelled:
             self.queue.put(("scan_cancelled", None))
@@ -1659,9 +1674,8 @@ class Backend(QObject):
             release_name = item.meta.name or item.path.stem
             match = item.meta_match
             note = item.meta_note or ""
-            if match is None and item.nfo is not None:
-                nfo_text = core.attrs.read_nfo_text(item.nfo)
-                match = core.meta_module.parse_nfo_kodi(nfo_text)
+            if match is None and item.nfo_text:
+                match = core.meta_module.parse_nfo_kodi(item.nfo_text)
                 if match is not None:
                     note = "NFO (local)"
             if match is not None:

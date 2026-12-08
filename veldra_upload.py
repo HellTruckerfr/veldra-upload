@@ -2089,6 +2089,7 @@ class PreviewItem:
     screenshots: list[Path] = field(default_factory=list)
     attribute_input: str = ""
     detected_video_codec: str = ""
+    nfo_text: str = ""  # contenu du .nfo lu une seule fois (mis en cache par build_preview)
     tmdb_season_counts: dict[int, int] = field(default_factory=dict)
     tmdb_series_ended: bool = False
     attribute_ids: list[int] = field(default_factory=list)
@@ -2123,8 +2124,8 @@ def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Op
                 sources.append(("MediaInfo", attrs.features_from_mediainfo(video)))
         except OSError:
             pass
-    if item.nfo is not None:
-        sources.append(("NFO", attrs.features_from_nfo(attrs.read_nfo_text(item.nfo))))
+    if item.nfo_text:
+        sources.append(("NFO", attrs.features_from_nfo(item.nfo_text)))
     sources.append(("nom", attrs.features_from_text(f"{item.meta.name} {item.path.stem}")))
     return attrs.match_groups(category.groups, sources)
 
@@ -2192,6 +2193,7 @@ def build_preview(
             # data_dir ou origine sur la seedbox (sftp:) : le .nfo du pack est
             # téléchargé à la demande dans un dossier temporaire local.
             item.nfo = config.remote_nfo_fetcher(meta, relative_parent, origin_dirs)
+        item.nfo_text = attrs.read_nfo_text(item.nfo) if item.nfo is not None else ""
         item.screenshots = find_screenshots(config, meta)
     except OSError as exc:
         item.error = f"lecture impossible : {exc}"
@@ -2458,9 +2460,8 @@ def apply_meta(item: PreviewItem, config: Config) -> None:
     if not _can_enrich_meta(item, config):
         return
     release_name = item.meta.name or item.path.stem
-    nfo_text = attrs.read_nfo_text(item.nfo) if item.nfo is not None else ""
     try:
-        match, note = meta_module.lookup(release_name, nfo_text)
+        match, note = meta_module.lookup(release_name, item.nfo_text)
     except meta_module.MetaError as exc:
         item.meta_note = f"métadonnées : {exc}"
         return
