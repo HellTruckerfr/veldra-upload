@@ -9,6 +9,7 @@ tout l'écosystème QML (Quick 3D, graphiques, contrôles…) dont Veldra Upload
 ne se sert pas : on ne garde que les bibliothèques dont WebEngine dépend
 réellement, et les langues français et anglais de Chromium.
 """
+import os
 import re
 import sys
 from pathlib import Path
@@ -18,12 +19,30 @@ ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - fourni par PyInstaller
 webview2 = ROOT / "build" / "webview2"
 webview2_files = [(str(path), "webview2") for path in webview2.iterdir()] if sys.platform == "win32" and webview2.is_dir() else []
 
+# Dépendances crypto de paramiko : leurs extensions natives (.pyd) doivent être
+# embarquées comme BINAIRES (pas dans le PYZ), sinon « DLL load failed » au
+# lancement de l'exe. collect_all embarque aussi les DLL externes (bcryptprimitives…).
+from PyInstaller.utils.hooks import collect_all
+crypto_datas, crypto_binaries, crypto_hidden = [], [], []
+for pkg in ("paramiko", "cryptography", "bcrypt", "nacl"):
+    d, b, h = collect_all(pkg)
+    crypto_datas += d
+    crypto_binaries += b
+    crypto_hidden += h
+# bcryptprimitives.dll est une DLL système Windows requise par _rust.pyd/_bcrypt.pyd :
+# PyInstaller ne la détecte pas toujours -> on l'ajoute explicitement sous Windows.
+if sys.platform == "win32":
+    sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "bcryptprimitives.dll"
+    if sys32.is_file():
+        crypto_binaries.append((str(sys32), "."))
+
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
     pathex=[str(ROOT)],
     # Outils Node de préparation (envoi aux clients BitTorrent, NFO FFmpeg) :
     # lancés avec le Node.js du système, embarqués avec leurs dépendances.
-    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files,
+    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files + crypto_datas,
+    binaries=crypto_binaries,
     hiddenimports=[
         "veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
         "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine",
@@ -36,7 +55,7 @@ a = Analysis(  # noqa: F821
         "cryptography", "cryptography.hazmat", "cryptography.hazmat.backends", "cryptography.hazmat.backends.openssl",
         "cryptography.hazmat.primitives", "cryptography.hazmat.bindings", "cryptography.hazmat.bindings._rust",
         "bcrypt", "bcrypt._bcrypt", "nacl", "nacl._sodium",
-    ],
+    ] + crypto_hidden,
     excludes=[
         "PySide6.QtQuick3D", "PySide6.Qt3DCore", "PySide6.QtCharts", "PySide6.QtGraphs",
         "PySide6.QtMultimedia", "PySide6.QtPdf", "PySide6.QtSql", "PySide6.QtTest",
