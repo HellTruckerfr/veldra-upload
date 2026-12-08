@@ -29,12 +29,22 @@ for pkg in ("paramiko", "cryptography", "bcrypt", "nacl"):
     crypto_datas += d
     crypto_binaries += b
     crypto_hidden += h
-# bcryptprimitives.dll est une DLL système Windows requise par _rust.pyd/_bcrypt.pyd :
-# PyInstaller ne la détecte pas toujours -> on l'ajoute explicitement sous Windows.
+# DLL système requise par _rust.pyd/_bcrypt.pyd : PyInstaller ne la détecte pas
+# toujours -> on l'ajoute explicitement sous Windows.
 if sys.platform == "win32":
     sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "bcryptprimitives.dll"
     if sys32.is_file():
         crypto_binaries.append((str(sys32), "."))
+# python3t.dll : nom sous lequel _rust.pyd (cryptography) importe l'ABI Python.
+# En dev, Windows résout cet alias tout seul ; dans l'exe gelé il faut le fournir.
+# Sur un Python standard (non free-threaded), python3t.dll = python3.dll : on
+# embarque donc python3.dll une seconde fois sous le nom attendu.
+if sys.platform == "win32":
+    import sysconfig
+    bindir = Path(sysconfig.get_config_var("BINDIR") or sys.prefix)
+    py3 = bindir / "python3.dll"
+    if py3.is_file():
+        crypto_binaries.append((str(py3), "python3t.dll"))  # (src, dest_name) -> racine de l'exe
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
