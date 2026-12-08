@@ -1445,21 +1445,35 @@ class Backend(QObject):
                 if meta.multi_file:
                     bases.append(norm)
         # data_dir peut désigner la racine média (…/media/Audiobooks) avec le pack
-        # dans un sous-dossier auteur : on descend d'un niveau en scannant les
-        # sous-dossiers de data_dir qui contiennent le root_name.
+        # dans un sous-dossier auteur : on descend de DEUX niveaux en comparant les
+        # noms NORMALISÉS (le root_name est en nommage scène « A.B.C », le dossier
+        # réel a des espaces/tirets « A B - C » : norm() enlève toute ponctuation).
         if remote_data:
             root = posixpath.normpath(remote_data)
+            target_norm = core.attrs.norm(meta.root_name)
             try:
                 with self.seedbox.lock:
                     session = self.seedbox.require()
-                    for entry in session.entries(root):
-                        if stat_mod.S_ISDIR(entry.st_mode) and valid_segment(entry.filename):
-                            sub = posixpath.join(root, entry.filename)
-                            candidate = posixpath.join(sub, meta.root_name)
-                            if candidate not in bases:
-                                bases.append(candidate)
-                            if sub not in bases:
-                                bases.append(sub)
+
+                    def scan_dir(folder: str, depth: int) -> None:
+                        if depth > 2:
+                            return
+                        try:
+                            entries = session.entries(folder)
+                        except (OSError, ValueError, EOFError):
+                            return
+                        for entry in entries:
+                            if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
+                                continue
+                            sub = posixpath.join(folder, entry.filename)
+                            if core.attrs.norm(entry.filename) and core.attrs.norm(entry.filename) in target_norm:
+                                # ce dossier EST le pack (ou en fait partie)
+                                if sub not in bases:
+                                    bases.append(sub)
+                            if depth < 2:
+                                scan_dir(sub, depth + 1)
+
+                    scan_dir(root, 0)
             except (OSError, ValueError, EOFError):
                 pass
         # Répertoire temporaire dédié (PAS self.stage : il contient les .torrent
