@@ -44,7 +44,15 @@ if sys.platform == "win32":
     bindir = Path(sysconfig.get_config_var("BINDIR") or sys.prefix)
     py3 = bindir / "python3.dll"
     if py3.is_file():
-        crypto_binaries.append((str(py3), "."))  # python3.dll à la racine, comme python3.dll
+        # PyInstaller déduplique par nom de fichier : un 2e tuple (src, '.') avec le
+        # même basename est ignoré. On copie donc python3.dll sous python3t.dll dans
+        # un temp et on embarque CETTE copie (basename différent = entrée différente).
+        import shutil
+        alias_dir = ROOT / "build" / "py-alias"
+        alias_dir.mkdir(parents=True, exist_ok=True)
+        alias = alias_dir / "python3t.dll"
+        shutil.copyfile(py3, alias)
+        crypto_binaries.append((str(alias), "."))
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
