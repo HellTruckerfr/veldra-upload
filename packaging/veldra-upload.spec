@@ -44,7 +44,7 @@ if sys.platform == "win32":
     bindir = Path(sysconfig.get_config_var("BINDIR") or sys.prefix)
     py3 = bindir / "python3.dll"
     if py3.is_file():
-        crypto_binaries.append((str(py3), "python3t.dll"))  # (src, dest_name) -> racine de l'exe
+        crypto_binaries.append((str(py3), "."))  # python3.dll à la racine, comme python3.dll
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
