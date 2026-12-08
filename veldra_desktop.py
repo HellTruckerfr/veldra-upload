@@ -31,6 +31,7 @@ import csv
 import io
 import json
 import os
+import stat as stat_mod
 import queue
 import tempfile
 import re
@@ -1437,7 +1438,30 @@ class Backend(QObject):
             text = str(origin)
             remote = outils.remote_path(text)
             if remote:
-                bases.append(posixpath.join(posixpath.normpath(remote), meta.root_name) if meta.multi_file else posixpath.normpath(remote))
+                norm = posixpath.normpath(remote)
+                # L'origine peut désigner le pack lui-même OU son parent (selon la
+                # méthode de création) : on essaie les deux.
+                bases.append(posixpath.join(norm, meta.root_name) if meta.multi_file else norm)
+                if meta.multi_file:
+                    bases.append(norm)
+        # data_dir peut désigner la racine média (…/media/Audiobooks) avec le pack
+        # dans un sous-dossier auteur : on descend d'un niveau en scannant les
+        # sous-dossiers de data_dir qui contiennent le root_name.
+        if remote_data:
+            root = posixpath.normpath(remote_data)
+            try:
+                with self.seedbox.lock:
+                    session = self.seedbox.require()
+                    for entry in session.entries(root):
+                        if stat_mod.S_ISDIR(entry.st_mode) and valid_segment(entry.filename):
+                            sub = posixpath.join(root, entry.filename)
+                            candidate = posixpath.join(sub, meta.root_name)
+                            if candidate not in bases:
+                                bases.append(candidate)
+                            if sub not in bases:
+                                bases.append(sub)
+            except (OSError, ValueError, EOFError):
+                pass
         # Répertoire temporaire dédié (PAS self.stage : il contient les .torrent
         # stagés quand on scanne un dossier distant).
         nfo_stage = tempfile.TemporaryDirectory(prefix="veldra-nfo-")

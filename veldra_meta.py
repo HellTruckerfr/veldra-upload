@@ -356,18 +356,34 @@ def itunes_search_audiobook(query: str, year: Optional[int] = None) -> Optional[
     if not isinstance(results, list):
         return None
     target = re.sub(r"[^\w]+", " ", query.casefold()).strip()
+    target_words = set(target.split())
 
     def score(item: dict[str, Any]) -> tuple[int, int]:
         name = re.sub(r"[^\w]+", " ", str(item.get("trackName") or item.get("collectionName") or "").casefold()).strip()
-        bonus = 2 if name == target else (1 if target and target in name else 0)
+        name_words = set(name.split())
+        # Exige un recouvrement réel : ≥ la moitié des mots du titre demandé
+        # (évite « La Main gauche de la nuit » pour « Les Néduleuses… »).
+        common = len(target_words & name_words)
+        if name == target:
+            bonus = 10
+        elif target_words and common >= max(2, len(target_words) // 2):
+            bonus = 1 + common
+        else:
+            bonus = 0
         date = str(item.get("releaseDate") or "")
         if year and date[:4] == str(year):
             bonus += 1
-        return (bonus, 0)
+        return (bonus, common)
 
     candidates = [item for item in results if isinstance(item, dict)]
     candidates.sort(key=score, reverse=True)
+    # On ne retient que le meilleur candidat SI son score est positif :
+    # un score 0 = aucun mot commun = probablement un homonyme.
+    if not candidates or score(candidates[0])[0] <= 0:
+        return None
     for item in candidates[:3]:
+        if score(item)[0] <= 0:
+            break
         match = _itunes_match(item)
         if match and match.title:
             return match
