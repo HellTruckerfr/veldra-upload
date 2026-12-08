@@ -1668,8 +1668,14 @@ function renameEvent(event) {
         progress.max=event.total;progress.value=event.done;status.textContent=`Analyse ${event.done} / ${event.total}`;
         if(m._current===null){m._current=event.row.id;m._renderEditor();}
         m._renderList();
+    }else if(event.type==="empty"){
+        m._emptyText=event.text;
     }else if(event.type==="ready"){
-        m._renamePhase="ready";status.textContent=`${m._rows.size} fichier(s) — sélectionnez les fichiers à renommer.`;progress.hidden=true;m._renderList();
+        m._renamePhase="ready";progress.hidden=true;
+        status.textContent=m._rows.size
+            ? `${m._rows.size} fichier(s) — sélectionnez les fichiers à renommer.`
+            : (m._emptyText || "Aucun média à renommer dans ce dossier.");
+        m._renderList();
     }else if(event.type==="error"){
         m._renamePhase="ready";status.textContent=event.text;$(".rename-workspace",m).inert=false;m._renderList();
     }else if(event.type==="complete"){
