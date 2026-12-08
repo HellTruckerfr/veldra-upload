@@ -1771,6 +1771,77 @@ function openPicker(target) {
     return '';
   });
 }
+// Le message d'état est en haut de la page : sans alerte, un refus passe
+// inaperçu quand on vient de cliquer sur le bouton, tout en bas.
+function refuseRename(message) {
+  $('status').className = 'notice';
+  $('status').textContent = message;
+  alert(message);
+}
+
+const renameDialog = $('renamePicker');
+let renameFolder;
+
+function renameRowElements() {
+  return [...$('renameRows').querySelectorAll('[data-original]')];
+}
+
+function openRemoteRename(folder) {
+  run('Lecture du dossier distant…', async () => {
+    const { rows } = await request('/rename-plan', { folder, remote: true });
+    renameFolder = folder;
+    $('renameRows').replaceChildren();
+    $('renameStatus').className = '';
+    $('renameStatus').textContent = rows.length
+      ? 'Aucun fichier n’est modifié tant que vous n’avez pas cliqué sur « Appliquer ».'
+      : 'Aucune vidéo trouvée directement dans ce dossier.';
+    for (const row of rows) {
+      const line = document.createElement('div');
+      line.className = 'rename-row';
+      line.dataset.original = row.original;
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = Boolean(row.proposed) && row.proposed !== row.original;
+      check.disabled = !row.proposed;
+      const label = document.createElement('p');
+      label.textContent = row.original;
+      const target = document.createElement('input');
+      target.value = row.proposed || row.original;
+      target.disabled = !row.proposed;
+      target.setAttribute('aria-label', 'Nouveau nom pour ' + row.original);
+      line.append(check, label, target);
+      if (row.note) {
+        const note = document.createElement('p');
+        note.className = 'notice';
+        note.textContent = row.note;
+        line.append(note);
+      }
+      $('renameRows').append(line);
+    }
+    renameDialog.showModal();
+    return '';
+  });
+}
+
+$('renameCancel').addEventListener('click', () => renameDialog.close());
+$('renameApply').addEventListener('click', () => {
+  const rows = renameRowElements()
+    .filter(line => line.querySelector('input[type=checkbox]').checked)
+    .map(line => ({ original: line.dataset.original, target: line.querySelector('input:not([type=checkbox])').value.trim() }));
+  if (!rows.length) {
+    $('renameStatus').className = 'notice';
+    $('renameStatus').textContent = 'Cochez au moins une ligne à renommer.';
+    return;
+  }
+  if (!confirm('Renommer ' + rows.length + ' fichier(s) sur la seedbox ? Les torrents déjà créés sur ces fichiers ne retrouveront plus leurs données.')) return;
+  renameDialog.close();
+  run('Renommage sur la seedbox…', async () => {
+    const { renamed } = await request('/rename-apply', { folder: renameFolder, remote: true, rows });
+    clearScannedLot();
+    return renamed + ' fichier(s) renommé(s). Cliquez sur Analyser pour relire le dossier.';
+  });
+});
+
 function selectScanPath(path, file) {
   singleFile = file;
   if (file) {
@@ -1800,10 +1871,10 @@ $('pick').addEventListener('click', () => openPicker('folder'));
 $('pickFile').addEventListener('click', () => openPicker('file'));
 $('renameMedia').addEventListener('click', () => {
   const folder = cleanPath($('folder').value, remote);
-  if (!folder || singleFile || remote) {
-    $('status').textContent = 'Pour renommer, choisissez le dossier des vidéos sur ce PC ou sur un lecteur réseau Windows.';
-    return;
-  }
+  // Un refus muet passait pour une panne : le motif est dit sur place.
+  if (!folder) return refuseRename('Indiquez d’abord le dossier des vidéos, avec « Un dossier entier… ».');
+  if (singleFile) return refuseRename('Le renommage porte sur un dossier entier : choisissez « Un dossier entier… », pas un fichier seul.');
+  if (remote) return openRemoteRename(folder);
   if (lot && !confirm('Le renommage ferme l’aperçu en cours. Il faudra analyser le dossier à nouveau. Continuer ?')) return;
   run('Renommage ouvert dans une fenêtre séparée…', async () => {
     try {

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -60,11 +61,44 @@ class UrlTests(unittest.TestCase):
             with self.assertRaises(updater.UpdateError):
                 updater._check_url(url)
 
+    def test_latest_release_accepts_canonical_and_mixed_repository_case(self) -> None:
+        item = release()
+        for repository in ("veldra-opensource/veldra-upload", "Veldra-opensource/VELDRA-UPLOAD"):
+            base_url = f"https://github.com/{repository}/releases/download/{item.tag}"
+            data = {
+                "tag_name": item.tag,
+                "assets": [
+                    {"name": name, "browser_download_url": f"{base_url}/{name}"}
+                    for name in (item.asset_name, updater.CHECKSUMS_NAME)
+                ],
+            }
+            with self.subTest(repository=repository), patch.object(
+                updater, "_open", return_value=FakeResponse(json.dumps(data).encode())
+            ), patch.object(updater, "asset_name_for_platform", return_value=item.asset_name):
+                result = updater.check_for_update("2.1.9")
+                self.assertIsNotNone(result)
+                self.assertEqual(result.asset_url, f"{base_url}/{item.asset_name}")
+                self.assertEqual(result.checksums_url, f"{base_url}/{updater.CHECKSUMS_NAME}")
+
+    def test_asset_url_remains_exact_outside_repository_case(self) -> None:
+        item = release()
+        for url in (
+            item.asset_url.replace("github.com", "github.com.example"),
+            item.asset_url.replace("https:", "http:"),
+            item.asset_url.replace("/download/", "/DOWNLOAD/"),
+            item.asset_url.replace("/v9.0.0/", "/v9.0.1/"),
+            item.asset_url.replace(item.asset_name, item.asset_name.upper()),
+            item.asset_url + "?other=1",
+            item.asset_url + "#other",
+        ):
+            with self.subTest(url=url), self.assertRaises(updater.UpdateError):
+                updater._check_release_asset(url, item.tag, item.asset_name)
+
 
 class DownloadTests(unittest.TestCase):
     def test_wrong_repository_is_rejected(self):
         item = release()
-        item.asset_url = item.asset_url.replace(updater.REPOSITORY, "other/repo")
+        item.asset_url = item.asset_url.replace("Veldra-opensource/veldra-upload", "other/repo")
         with tempfile.TemporaryDirectory() as tmp, patch.object(updater, "_open") as opener:
             with self.assertRaises(updater.UpdateError):
                 updater.download_and_verify(item, Path(tmp))

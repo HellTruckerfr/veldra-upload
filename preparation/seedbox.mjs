@@ -94,6 +94,9 @@ export async function connectSftp({ host, port, username, password, fingerprint 
       readFile: name => call(handle, 'readFile', name),
       mkdir: name => call(handle, 'mkdir', name),
       unlink: name => call(handle, 'unlink', name),
+      // Les serveurs n'écrasent pas tous un fichier existant de la même façon :
+      // l'appelant vérifie que la destination est libre avant de renommer.
+      rename: (from, to) => call(handle, 'rename', from, to),
       async openTorrent(name) {
         let file;
         try { file = await call(handle, 'open', name, 'wx'); }

@@ -1,8 +1,8 @@
-import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
+import { lstat, readFile, readdir, realpath, rename } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 
-export const localSource = { path, lstat, readFile, readdir, realpath, createReadStream };
+export const localSource = { path, lstat, readFile, readdir, realpath, createReadStream, rename };
 
 export async function openFolder(requested, source = localSource) {
   const { path } = source;

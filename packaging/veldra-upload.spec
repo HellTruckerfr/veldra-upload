@@ -27,6 +27,10 @@ a = Analysis(  # noqa: F821
     hiddenimports=[
         "veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
         "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine",
+        # Importés seulement à l'ouverture de la fenêtre de renommage.
+        "veldra_rename", "veldra_tmdb",
+        # Nouveau module local : fiches de présentation depuis le .nfo embarqué.
+        "veldra_meta",
         # SFTP et toutes ses dépendances cryptographiques
         "paramiko", "paramiko.transport", "paramiko.client", "paramiko.sftp_client",
         "cryptography", "cryptography.hazmat", "cryptography.hazmat.backends", "cryptography.hazmat.backends.openssl",

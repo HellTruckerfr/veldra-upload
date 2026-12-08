@@ -77,7 +77,7 @@ import veldra_meta as meta_module
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.1.9"
+__version__ = "2.1.11"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 

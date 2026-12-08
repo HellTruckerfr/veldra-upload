@@ -280,6 +280,17 @@
       <a href="https://www.themoviedb.org/" rel="noreferrer"><img src="/tmdb-logo.svg" width="100" alt="TMDB"></a>
       <p lang="en">This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
     </details>
+    <dialog id="renamePicker" aria-labelledby="renameTitle">
+      <h2 id="renameTitle">Renommer les vidéos de la seedbox</h2>
+      <p>Les noms proposés viennent du nom actuel de chaque fichier : rien n’est deviné.
+        Corrigez ce qui manque avant d’appliquer. Décochez une ligne pour la laisser telle quelle.</p>
+      <p id="renameStatus" role="status"></p>
+      <div id="renameRows"></div>
+      <div class="actions">
+        <button id="renameApply" type="button">Appliquer les renommages</button>
+        <button id="renameCancel" type="button" class="secondary">Fermer</button>
+      </div>
+    </dialog>
     <dialog id="tmdbPicker" aria-labelledby="tmdbTitle">
       <h2 id="tmdbTitle">Choisir une fiche TMDB</h2>
       <div id="tmdbResults"></div>

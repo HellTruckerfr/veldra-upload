@@ -85,6 +85,10 @@ dialog::backdrop { background: #172f2a66; }
 #browseForm { margin-top: .65rem; }
 #browseEntries { max-height: 42vh; overflow: auto; margin: .65rem 0; display: grid; gap: .25rem; }
 #browseEntries button { text-align: left; overflow-wrap: anywhere; }
+#renameRows { max-height: 52vh; overflow: auto; margin: .65rem 0; display: grid; gap: .55rem; }
+.rename-row { display: grid; grid-template-columns: auto 1fr; gap: .25rem .55rem; align-items: center; border-bottom: 1px solid #dfe8e4; padding-bottom: .55rem; }
+.rename-row p { margin: 0; overflow-wrap: anywhere; grid-column: 2; }
+.rename-row input:not([type=checkbox]) { grid-column: 2; width: 100%; }
 #tmdbResults { max-height: 54vh; overflow: auto; margin: .65rem 0; }
 #tmdbResults article { margin-right: .25rem; }
 #tmdbResults article button { margin-top: .5rem; }
