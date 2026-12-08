@@ -25,7 +25,9 @@ a = Analysis(  # noqa: F821
     # lancés avec le Node.js du système, embarqués avec leurs dépendances.
     datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files,
     hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
-                   "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine", "paramiko"],
+                   "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils",
+                   # Importés seulement à l'ouverture de la fenêtre de renommage.
+                   "veldra_rename", "veldra_tmdb", "fusion_engine", "paramiko"],
     excludes=[
         "PySide6.QtQuick3D", "PySide6.Qt3DCore", "PySide6.QtCharts", "PySide6.QtGraphs",
         "PySide6.QtMultimedia", "PySide6.QtPdf", "PySide6.QtSql", "PySide6.QtTest",

@@ -736,18 +736,31 @@ class Backend(QObject):
 
     @Slot(str, str, result=bool)
     def renameLocalMedia(self, start: str, tmdb_key: str) -> bool:  # noqa: N802
-        if self._busy() or sys.platform != "win32":
+        if self._busy():
             return False
-        import veldra_rename as renamer
+        if sys.platform != "win32":
+            self.toast("Le renommage n'est disponible que sous Windows.", "warn")
+            return False
+        try:
+            import veldra_rename as renamer
+        except ImportError as exc:
+            self.toast(f"Renommage indisponible : {exc}", "warn")
+            return False
         folder = self._pick_path("folder", "Dossier des médias à renommer", start)
         if not folder:
             return False
-        root = Path(folder).resolve()
-        key = tmdb_key.strip()
-        if not key and self.prefs.get("remember_tmdb"):
-            key = prefs_store.load_secret("tmdb_key") or ""
-        if not key:
-            key = core.tmdb.load_key(base_dir())
+        # Sans ce filet, la moindre erreur refermait la fenêtre sans un mot et
+        # le renommage passait pour un bouton mort.
+        try:
+            root = Path(folder).resolve()
+            key = tmdb_key.strip()
+            if not key and self.prefs.get("remember_tmdb"):
+                key = prefs_store.load_secret("tmdb_key") or ""
+            if not key:
+                key = core.tmdb.load_key(base_dir())
+        except Exception as exc:
+            self.toast(f"Dossier illisible : {exc.__class__.__name__} — {exc}", "warn")
+            return False
         self.rename_tmdb_key = key
         self.emit("rename_event", event={"type":"tmdb_status","text":"TMDB : clé disponible" if key else "TMDB : aucune clé disponible"})
         self.rename_root = root
@@ -763,6 +776,10 @@ class Backend(QObject):
             try:
                 client = core.tmdb.TmdbClient(key, self.config.tmdb_language) if key else None
                 paths = sorted(p for p in root.iterdir() if p.suffix.lower() in renamer.VIDEO | renamer.BOOKS | renamer.COMICS | renamer.AUDIO)
+                if not paths:
+                    self.queue.put(("rename_event", {"type": "empty", "text":
+                        "Aucun média directement dans « " + root.name + " ». Seuls les fichiers du dossier choisi "
+                        "sont examinés, pas ceux de ses sous-dossiers : choisissez le dossier qui contient les vidéos."}))
                 for index, path in enumerate(paths):
                     if self.rename_cancel.is_set():
                         break
@@ -854,9 +871,11 @@ class Backend(QObject):
     def renameAbort(self) -> None:  # noqa: N802
         if self.tool_busy == "rename" and self.rename_phase != "applying":
             self.rename_cancel.set()
-            if self.rename_phase == "ready":
-                self.queue.put(("rename_done", 0))
             self.rename_phase = "cancelled"
+            # Toujours rendre la main : fermer la fenêtre pendant l'analyse
+            # laissait l'application occupée, et tout outil ouvert ensuite se
+            # refermait aussitôt sur « une opération est déjà en cours ».
+            self.queue.put(("rename_done", 0))
 
     @Slot()
     def seedboxConnectSaved(self) -> None:  # noqa: N802
