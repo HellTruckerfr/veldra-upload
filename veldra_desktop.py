@@ -1860,11 +1860,17 @@ class Backend(QObject):
 
     @Slot(str)
     def createStart(self, options_json: str) -> None:  # noqa: N802
-        if self.creating or self.publishing:
+        # Ces refus étaient muets : la création semblait sans effet.
+        if self.creating:
+            self.toast("Une création est déjà en cours : attendez sa fin ou annulez-la.", "warn")
+            return
+        if self.publishing:
+            self.toast("Publication en cours : attendez sa fin avant de créer un torrent.", "warn")
             return
         try:
             options = json.loads(options_json)
         except ValueError:
+            self.toast("Demande de création illisible. Rouvrez la fenêtre de création.", "warn")
             return
         if self.tool_busy or self.scanning:
             self.toast("Une opération est déjà en cours : attendez sa fin.", "warn")
