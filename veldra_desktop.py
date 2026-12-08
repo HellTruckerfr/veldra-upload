@@ -752,7 +752,7 @@ class Backend(QObject):
         # Sans ce filet, la moindre erreur refermait la fenêtre sans un mot et
         # le renommage passait pour un bouton mort.
         try:
-            root = Path(folder).resolve()
+            root = renamer.resolved(Path(folder))
             key = tmdb_key.strip()
             if not key and self.prefs.get("remember_tmdb"):
                 key = prefs_store.load_secret("tmdb_key") or ""

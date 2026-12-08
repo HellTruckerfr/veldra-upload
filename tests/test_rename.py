@@ -88,3 +88,19 @@ class RenameTests(unittest.TestCase):
     def test_candidates_available_when_ambiguous(self):
         f,_=rename.describe(Path("Baghead.mkv"),client=FakeTMDB(["2008","2023"]))
         self.assertEqual([m["year"] for m in f["tmdb_candidates"]],["2008","2023"])
+    def test_resolved_tolerates_unresolvable_volume(self):
+        """Un lecteur reseau peut refuser la resolution (WinError 1005)."""
+        class Reseau(type(Path("."))):
+            def resolve(self, strict=False):
+                raise OSError(1005, "Le volume ne contient pas de systeme de fichiers connu")
+        chemin = Reseau("Z:/media/Films/Film.mkv")
+        self.assertEqual(rename.resolved(chemin), chemin.absolute())
+
+    def test_source_identity_sans_numero_inode(self):
+        """Sans identifiant de fichier, l'empreinte retombe sur le chemin."""
+        class Reseau(type(Path("."))):
+            def resolve(self, strict=False):
+                raise OSError(1005, "volume inconnu")
+        empreinte = rename.source_identity(Reseau("Z:/media/Film.mkv"), (0, 0, 10, 20))
+        self.assertEqual(len(empreinte), 64)
+
