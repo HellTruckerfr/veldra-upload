@@ -50,20 +50,51 @@ def creation_inventory(source: str, method: str, each: bool = False, seedbox=Non
             session = seedbox.require()
             info = session.client.lstat(remote)
             pack = stat.S_ISDIR(info.st_mode)
-            _, files = session.creation_files(remote, pack=pack, include_annexes=method in {"rutorrent", "qbittorrent"})
-        entries = [{"path": "/".join(parts) if parts else posixpath.basename(remote), "size": size} for parts, size in files]
+            if method == "audiobooks":
+                sources = session.audiobook_subfolders(remote)
+            elif method == "series" or each:
+                sources = session.series_subfolders(remote)
+            else:
+                sources = [remote]
+            entries = []
+            for item in sources:
+                lib_root = remote if method in {"audiobooks", "series", "ebooks", "movies"} else None
+                _, files = session.creation_files(
+                    item, pack=pack if len(sources) == 1 else True,
+                    include_annexes=method in {"rutorrent", "qbittorrent"},
+                    library_root=lib_root,
+                )
+                for file_tuple in files:
+                    # veldra_sftp.creation_files() renvoie des tuples de taille variable :
+                    # - si library_root est défini  => (path_parts, torrent_parts, size)
+                    # - sinon                       => (path_parts, size)
+                    if len(file_tuple) == 3:
+                        _, torrent_parts, size = file_tuple
+                        parts = torrent_parts
+                    elif len(file_tuple) == 2:
+                        parts, size = file_tuple
+                    else:
+                        raise ValueError(f"Réponse inattendue de création_files : {file_tuple!r}")
+                    entries.append({"path": "/".join(parts) if parts else posixpath.basename(item), "size": size})
+                    if len(entries) > core.MAX_TORRENT_FILES:
+                        raise ValueError("Inventaire trop volumineux : choisissez un dossier plus petit.")
         label = posixpath.basename(remote)
-        count = 1
+        count = len(sources)
     else:
         path = Path(source)
         if not source or not path.is_absolute():
             raise ValueError("Choisissez un dossier ou un fichier absolu.")
-        sources = creator.audiobook_folders(path) if method == 'audiobooks' else sorted(p for p in path.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))) if each and path.is_dir() else [path]
+        sources = creator.audiobook_folders(path) if method == 'audiobooks' else (
+            creator.series_folders(path) if method == 'series' else (
+            creator.ebooks_folders(path) if method == 'ebooks' else (
+            creator.movies_folders(path) if method == 'movies' else (
+                sorted(p for p in path.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))) if each and path.is_dir() else [path]
+            ))))
         entries = []
         for member in sources:
             files = creator.list_files(member)
             for _, parts, size in files:
-                relative = [path.name, *member.relative_to(path).parts, *parts] if method == "audiobooks" else (
+                relative = [path.name, *member.relative_to(path).parts, *parts] if method in {"audiobooks", "series", "ebooks", "movies"} else (
                     [member.name, *parts] if each and member.is_dir() else parts
                 )
                 entries.append({"path": "/".join(relative), "size": size})
@@ -251,10 +282,18 @@ class Seedbox:
         return verify
 
     def create_torrent(self, source: str, destination: str, announce: str, pack: bool,
-                       progress: Callable[[int, int], None], cancel=None) -> str:
+                       progress: Callable[[int, int], None], cancel=None, library_root: Optional[str] = None) -> str:
         with self.lock:
             session = self.require()
-            return session.create_torrent(source, destination, announce, pack=pack, progress=progress, cancel=cancel)
+            return session.create_torrent(source, destination, announce, pack=pack, progress=progress, cancel=cancel, library_root=library_root)
+
+    def audiobook_subfolders(self, root: str, cancel=None) -> list[str]:
+        with self.lock:
+            return self.require().audiobook_subfolders(root, cancel=cancel)
+
+    def series_subfolders(self, root: str, cancel=None) -> list[str]:
+        with self.lock:
+            return self.require().series_subfolders(root, cancel=cancel)
 
     def save_torrent(self, destination: str, name: str, data: bytes) -> str:
         with self.lock:

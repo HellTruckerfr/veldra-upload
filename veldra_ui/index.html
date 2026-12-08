@@ -75,19 +75,19 @@
 
 <!-- Barre de titre -->
 <header class="titlebar" id="titlebar">
-  <div class="lights" role="group" aria-label="Fenêtre">
-    <button class="light light--close" data-win="close" title="Fermer Veldra Upload" aria-label="Fermer"><svg viewBox="0 0 12 12"><path d="m3.5 3.5 5 5m0-5-5 5"/></svg></button>
-    <button class="light light--min" data-win="minimize" title="Réduire dans la barre des tâches" aria-label="Réduire"><svg viewBox="0 0 12 12"><path d="M3 6h6"/></svg></button>
-    <button class="light light--max" data-win="maximize" title="Agrandir la fenêtre (double-clic sur la barre)" aria-label="Agrandir"><svg viewBox="0 0 12 12"><path d="M4 8V4h4M8 4 4 8" class="when-normal"/><path d="M3.5 3.5h5v5h-5z" class="when-max"/></svg></button>
-    <span class="light-wrap">
-      <button class="light light--full" data-win="fullscreen" aria-label="Plein écran total" aria-describedby="full-tip"><svg viewBox="0 0 12 12"><path d="M2.5 5V2.5H5M7 2.5h2.5V5M9.5 7v2.5H7M5 9.5H2.5V7"/></svg></button>
-      <span class="tip" id="full-tip" role="tooltip"><strong>Plein écran total</strong>Cache tout le reste, barre des tâches comprise. Échap ou F11 pour en sortir.</span>
-    </span>
-  </div>
   <div class="titlebar__title"><svg class="mini-mark" viewBox="0 0 24 24"><rect width="24" height="24" rx="7" fill="url(#brand)"/><path d="M5.5 7 12 18l6.5-11" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Veldra Upload</div>
   <div class="titlebar__right">
     <span class="session-chip" id="session-chip" hidden></span>
     <span class="clock" id="clock"></span>
+    <div class="winbtns" role="group" aria-label="Fenêtre">
+      <button class="winbtn winbtn--min" data-win="minimize" title="Réduire" aria-label="Réduire"><svg viewBox="0 0 12 12"><path d="M3 6h6"/></svg></button>
+      <button class="winbtn winbtn--max" data-win="maximize" title="Agrandir (double-clic sur la barre)" aria-label="Agrandir"><svg viewBox="0 0 12 12"><path d="M3.5 3.5h5v5h-5z" class="when-normal"/><path d="M4.5 4.5h3v3h-3zM3.5 3.5h5v5h-5z" class="when-max"/></svg></button>
+      <span class="winbtn-wrap">
+        <button class="winbtn winbtn--full" data-win="fullscreen" aria-label="Plein écran total" aria-describedby="full-tip"><svg viewBox="0 0 12 12"><path d="M2.5 5V2.5H5M7 2.5h2.5V5M9.5 7v2.5H7M5 9.5H2.5V7"/></svg></button>
+        <span class="tip" id="full-tip" role="tooltip"><strong>Plein écran total</strong>Cache tout le reste, barre des tâches comprise. Échap ou F11 pour en sortir.</span>
+      </span>
+      <button class="winbtn winbtn--close" data-win="close" title="Fermer Veldra Upload" aria-label="Fermer"><svg viewBox="0 0 12 12"><path d="m3.5 3.5 5 5m0-5-5 5"/></svg></button>
+    </div>
   </div>
 </header>
 
@@ -200,9 +200,22 @@
           <span class="drop__path" id="folder-path">Aucun dossier choisi</span>
         </div>
         <button class="btn btn--ghost btn--sm" id="pick-folder">Choisir…</button>
+        <button class="btn btn--ghost btn--sm" id="pick-folder-remote" title="Dossier sur la seedbox (SFTP)"><svg><use href="#i-server"/></svg>Seedbox…</button>
         <button class="btn btn--primary" id="scan">Analyser</button>
       </div>
       <p class="drop__hint">Astuce : glissez un dossier depuis l'explorateur, à droite.</p>
+
+      <div class="drop drop--data" id="drop-data">
+        <svg class="drop__icon"><use href="#i-drive"/></svg>
+        <div class="drop__text">
+          <span class="drop__label">Dossier des données (médias, .nfo, metadata.json)</span>
+          <span class="inline-pick drop__path">
+            <input class="input" id="desk-data" spellcheck="false" placeholder="Identique au dossier des .torrent si laissé vide">
+            <button class="btn btn--ghost btn--sm" id="desk-data-pick" type="button">Choisir…</button>
+            <button class="btn btn--ghost btn--sm" id="desk-data-remote" type="button" title="Dossier sur la seedbox (SFTP)"><svg><use href="#i-server"/></svg>Seedbox…</button>
+          </span>
+        </div>
+      </div>
 
       <div class="results" id="results">
         <div class="results__head">
@@ -306,6 +319,8 @@
   <button class="task" id="task-log"><svg><use href="#i-log"/></svg>Journal <b class="badge" id="log-badge" hidden></b></button>
   <span class="grow"></span>
   <button class="update-pill" id="update-pill" hidden></button>
+  <button class="task task--seedbox" id="task-seedbox" hidden title="Seedbox SFTP déconnectée — cliquez pour vous reconnecter"><svg><use href="#i-server"/></svg><span id="task-seedbox-label">Seedbox</span></button>
+  <button class="task" id="task-settings" title="Paramètres généraux (clients BitTorrent, thème, mises à jour…)"><svg><use href="#i-settings"/></svg>Paramètres</button>
   <span class="status" id="status-line"></span>
 </footer>
 

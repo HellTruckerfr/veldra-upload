@@ -24,8 +24,15 @@ a = Analysis(  # noqa: F821
     # Outils Node de préparation (envoi aux clients BitTorrent, NFO FFmpeg) :
     # lancés avec le Node.js du système, embarqués avec leurs dépendances.
     datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files,
-    hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
-                   "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine", "paramiko"],
+    hiddenimports=[
+        "veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
+        "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils", "fusion_engine",
+        # SFTP et toutes ses dépendances cryptographiques
+        "paramiko", "paramiko.transport", "paramiko.client", "paramiko.sftp_client",
+        "cryptography", "cryptography.hazmat", "cryptography.hazmat.backends", "cryptography.hazmat.backends.openssl",
+        "cryptography.hazmat.primitives", "cryptography.hazmat.bindings", "cryptography.hazmat.bindings._rust",
+        "bcrypt", "bcrypt._bcrypt", "nacl", "nacl._sodium",
+    ],
     excludes=[
         "PySide6.QtQuick3D", "PySide6.Qt3DCore", "PySide6.QtCharts", "PySide6.QtGraphs",
         "PySide6.QtMultimedia", "PySide6.QtPdf", "PySide6.QtSql", "PySide6.QtTest",

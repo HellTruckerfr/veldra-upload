@@ -61,6 +61,7 @@ _PATTERNS: list[tuple[str, str]] = [
     ("flac", r"flac"),
     ("opus", r"opus"),
     ("mp3", r"mp3"),
+    ("m4b", r"m4b"),
     ("multi", r"multi"),
     ("truefrench", r"truefrench|vff"),
     ("vfq", r"vfq"),
@@ -105,6 +106,7 @@ VALUE_SYNONYMS: dict[str, list[str]] = {
     "flac": ["flac"],
     "opus": ["opus"],
     "mp3": ["mp3"],
+    "m4b": ["m4b", "livreaudio", "audiobook", "audio"],  # livres audio : Format/Type côté site
     "multi": ["multi", "multilangue", "multilangues"],
     "truefrench": ["truefrench", "vff", "vfffrance", "frenchvff"],
     "vfq": ["vfq", "vfqquebec", "quebecois"],
@@ -302,6 +304,17 @@ def features_from_nfo(text: str) -> list[str]:
     return features
 
 
+def main_media_file(paths: Iterable[tuple[Optional[Path], int]]) -> Optional[Path]:
+    """Le plus gros fichier média (vidéo ou audio) d'un torrent : le « principal »."""
+    best: Optional[tuple[int, Path]] = None
+    for path, size in paths:
+        if path is None or path.suffix.lower() not in VIDEO_EXTENSIONS | {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}:
+            continue
+        if best is None or size > best[0]:
+            best = (size, path)
+    return best[1] if best else None
+
+
 def main_video_file(paths: Iterable[tuple[Optional[Path], int]]) -> Optional[Path]:
     """Le plus gros fichier vidéo d'un torrent (celui que MediaInfo lira)."""
     best: Optional[tuple[int, Path]] = None
@@ -320,10 +333,20 @@ def read_nfo_text(path: Optional[Path], limit: int = 256 * 1024) -> str:
         data = path.read_bytes()[:limit]
     except OSError:
         return ""
+    # BOM UTF-8 d'abord, puis UTF-16 (Notepad Windows sauve les NFO en UTF-16),
+    # enfin cp437 en dernier recours.
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", "replace")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        return data.decode("cp437", "replace")
+        pass
+    # UTF-16 sans BOM : beaucoup d'octets nuls entre les caractères ASCII.
+    if len(data) > 4 and data[1::2].count(0) > len(data) // 4:
+        return data.decode("utf-16-le", "replace")
+    return data.decode("cp437", "replace")
 
 
 # ---------------------------------------------------------------------------

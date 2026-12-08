@@ -71,6 +71,7 @@ from urllib.parse import urlparse
 import veldra_attrs as attrs
 import veldra_seed as seed
 import veldra_tmdb as tmdb
+import veldra_meta as meta_module
 
 # ---------------------------------------------------------------------------
 # Constantes
@@ -192,7 +193,7 @@ DEFAULT_CATEGORY_RULES: list[dict[str, str]] = [
         "category": "jeux-video"
     },
     {
-        "pattern": "(?i)\\b(epub|pdf|mobi|cbz|cbr|livre|book|roman)\\b",
+        "pattern": "(?i)\\b(epub|pdf|mobi|cbz|cbr|livre|book|roman|audiobook|m4b|mp3|flac|ogg|opus|aac|audio)\\b",
         "category": "livres-bd"
     },
     {
@@ -264,6 +265,17 @@ class Config:
     tmdb_key: str = ""
     tmdb_language: str = "fr-FR"
     tmdb_categories: tuple[str, ...] = tmdb.DEFAULT_TMDB_CATEGORIES
+    # Fiches livres/audio/musique (NFO embarqué, BnF, iTunes via ASIN, Open Library).
+    meta_mode: str = "auto"  # auto | off
+    meta_categories: tuple[str, ...] = ("livres", "musique", "audio", "book", "ebook")
+    # Dossiers d'origine mémorisés à la création : {info_hash: [dossier source, ...]}.
+    # Jamais écrits dans config.json (préférences GUI uniquement) : sert à retrouver
+    # le .nfo quand le .torrent n'est pas à côté de son pack.
+    create_origins: dict[str, list[str]] = field(default_factory=dict)
+    # Appelable (meta, relative_parent, origin_dirs) -> Optional[Path] : télécharge le
+    # .nfo du pack quand data_dir / l'origine est sur la seedbox (préfixe sftp:/).
+    # Renseigné par l'interface bureau ; la ligne de commande reste 100 % locale.
+    remote_nfo_fetcher: Optional[Any] = None
 
 
 def validate_base_url(url: str) -> str:
@@ -675,6 +687,16 @@ def _is_padding(entry: dict[bytes, Any], segments: tuple[str, ...]) -> bool:
     if isinstance(attr, bytes) and b"p" in attr:
         return True
     return len(segments) >= 2 and segments[0] == ".pad"
+
+
+def torrent_info_hash(data: bytes) -> str:
+    """info_hash d'un .torrent déjà en mémoire (création distante, seedbox)."""
+    spans: dict[str, tuple[int, int]] = {}
+    decoded, position = _bdecode(data, 0, spans)
+    if position != len(data) or not isinstance(decoded, dict) or b"info" not in decoded or "info" not in spans:
+        raise BencodeError("Ce fichier .torrent ne contient pas de section « info » valide.")
+    start, end = spans["info"]
+    return hashlib.sha1(data[start:end]).hexdigest()
 
 
 def read_torrent(path: Path) -> TorrentMeta:
@@ -1422,6 +1444,14 @@ def resolve_category_id(
             found = catalog.lookup("films")
             if found is not None:
                 return found
+        # Pack audio (livre audio / musique) : un seul média audio dominant.
+        audios = [(parts, size) for parts, size in meta.files
+                  if parts and Path(parts[-1]).suffix.lower() in AUDIO_EXTENSIONS]
+        total = sum(size for _, size in meta.files) or 1
+        if audios and sum(size for _, size in audios) >= 0.9 * total:
+            found = catalog.lookup("livres-bd") or catalog.lookup("musique")
+            if found is not None:
+                return found
 
     if config.default_category:
         found = catalog.lookup(str(config.default_category))
@@ -1995,29 +2025,53 @@ def find_screenshots(config: Config, meta: TorrentMeta) -> list[Path]:
     return candidates[: max(0, int(config.max_screenshots))]
 
 
+AUDIO_EXTENSIONS = {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}
+
+
 def nfo_candidates(meta: TorrentMeta) -> list[tuple[str, ...]]:
-    """Cherche l’annexe du torrent, puis le rapport de sa vidéo principale."""
+    """Cherche l’annexe du torrent, puis le rapport du média principal (vidéo
+    ou, pour un livre audio, du .m4b/.mp3…), enfin le .nfo nommé comme le pack."""
     candidates = [(meta.path.with_suffix(".nfo").name,)]
-    videos = [(parts, size) for parts, size in meta.files
-              if parts and Path(parts[-1]).suffix.lower() in attrs.VIDEO_EXTENSIONS]
+    if meta.multi_file and meta.root_name:
+        candidates.append((meta.root_name + ".nfo",))
+    media = [(parts, size) for parts, size in meta.files
+             if parts and Path(parts[-1]).suffix.lower() in attrs.VIDEO_EXTENSIONS | AUDIO_EXTENSIONS]
+    videos = [m for m in media if Path(m[0][-1]).suffix.lower() in attrs.VIDEO_EXTENSIONS]
     if videos:
         ordered = sorted(videos)
         representatives = [ordered[0], max(videos, key=lambda member: member[1]), ordered[len(ordered)//2], ordered[-1]]
-        for parts, _ in representatives:
-            base, video = parts[:-1], parts[-1]
-            for prefix in ((meta.root_name,), ()) if meta.multi_file else ((),):
-                candidates.extend(prefix + base + (name,) for name in
-                                  (video + ".MediaInfo.nfo", video + ".nfo", Path(video).stem + ".nfo"))
+    else:
+        # Livre audio / musique : le plus gros fichier audio tient lieu de « principal ».
+        representatives = [max(media, key=lambda member: member[1])] if media else []
+    for parts, _ in representatives:
+        base, video = parts[:-1], parts[-1]
+        for prefix in ((meta.root_name,), ()) if meta.multi_file else ((),):
+            candidates.extend(prefix + base + (name,) for name in
+                              (video + ".MediaInfo.nfo", video + ".nfo", Path(video).stem + ".nfo"))
     return list(dict.fromkeys(candidates))
 
 
-def find_nfo(meta: TorrentMeta) -> Optional[Path]:
-    for parts in nfo_candidates(meta):
-        candidate = meta.path.parent.joinpath(*parts)
-        if any(parent.is_symlink() for parent in candidate.parents if parent != meta.path.parent and meta.path.parent in parent.parents):
-            continue
-        if is_safe_sidecar(candidate, MAX_NFO_BYTES):
-            return candidate
+def find_nfo(meta: TorrentMeta, origin_dirs: tuple[Path, ...] = (), data_dir: Optional[Path] = None, relative_parent: tuple[str, ...] = ()) -> Optional[Path]:
+    """.nfo à côté du .torrent, dans le dossier des données résolu (data_dir +
+    chemin relatif + racine du pack), ou dans le dossier d'origine mémorisé à
+    la création."""
+    bases = [meta.path.parent]
+    if data_dir is not None:
+        root = Path(data_dir).expanduser()
+        if root.is_dir() and not root.is_symlink():
+            bases.append(root.joinpath(*relative_parent) / meta.root_name if meta.multi_file else root.joinpath(*relative_parent))
+            bases.append(root / meta.root_name if meta.multi_file else root)
+    for origin in origin_dirs:
+        root = Path(origin).expanduser()
+        if root.is_dir() and not root.is_symlink():
+            bases.append(root / meta.root_name if meta.multi_file else root)
+    for base in bases:
+        for parts in nfo_candidates(meta):
+            candidate = base.joinpath(*parts)
+            if any(parent.is_symlink() for parent in candidate.parents if base in parent.parents):
+                continue
+            if is_safe_sidecar(candidate, MAX_NFO_BYTES):
+                return candidate
     return None
 
 
@@ -2048,6 +2102,8 @@ class PreviewItem:
     origin_path: Optional[Path] = None
     client_data_dir: str = ""
     technical_features: list[str] = field(default_factory=list)
+    meta_note: str = ""
+    meta_match: Optional["meta_module.MetaMatch"] = None  # mis en cache par apply_meta
 
 
 def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
@@ -2108,24 +2164,34 @@ def build_preview(
             override[key] for key in ("attributes", "attributs") if override.get(key)
         )
 
-    # Titre : CSV > nom interne du torrent > nom de fichier. Le serveur borne
-    # le titre à 255 caractères.
+    # Titre : CSV > nommage scène (fichier principal du pack, sans extension) >
+    # nom interne du torrent > nom de fichier. Le serveur borne à 255 caractères.
     title = ""
     if override:
         title = override.get("title") or override.get("titre") or ""
-    book_title = ""
-    if meta.multi_file and re.search(r"-[a-f0-9]{16}$", torrent_path.stem):
+    scene_name = ""
+    principal = attrs.main_media_file([(Path("/".join(parts)) if parts else None, size) for parts, size in meta.files])
+    if principal is not None:
+        scene_name = principal.stem  # nom du fichier principal sans extension
+    elif meta.multi_file and re.search(r"-[a-f0-9]{16}$", torrent_path.stem):
         parents = {parts[:-1] for parts, _ in meta.files if parts and Path(parts[-1]).suffix.lower() in {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}}
         if len(parents) == 1:
             parent = next(iter(parents))
             if parent:
                 digest = hashlib.sha256("/".join(parent).encode()).hexdigest()[:16]
                 if torrent_path.stem == f"{parent[-1][:50]}-{digest}":
-                    book_title = parent[-1]
-    item.title = (title.strip() or book_title or meta.name or torrent_path.stem)[:255]
+                    scene_name = parent[-1]
+    item.title = (title.strip() or scene_name or meta.name or torrent_path.stem)[:255]
 
+    data_dir = Path(config.data_dir).expanduser() if config.data_dir else None
+    relative_parent = relative.parent.parts  # () si le .torrent est à la racine du dossier scanné
+    origin_dirs = tuple(Path(p) for p in (config.create_origins.get(meta.info_hash.lower()) or ()) if p)
     try:
-        item.nfo = find_nfo(meta)
+        item.nfo = find_nfo(meta, origin_dirs, data_dir, relative_parent)
+        if item.nfo is None and config.remote_nfo_fetcher is not None:
+            # data_dir ou origine sur la seedbox (sftp:) : le .nfo du pack est
+            # téléchargé à la demande dans un dossier temporaire local.
+            item.nfo = config.remote_nfo_fetcher(meta, relative_parent, origin_dirs)
         item.screenshots = find_screenshots(config, meta)
     except OSError as exc:
         item.error = f"lecture impossible : {exc}"
@@ -2360,6 +2426,58 @@ def _can_enrich_tmdb(item: PreviewItem, config: Config) -> bool:
         and (not item.error or item.error.startswith("attribut obligatoire manquant :"))
         and tmdb.category_wants_tmdb(item.category_slug, config.tmdb_categories)
     )
+
+
+def _can_enrich_meta(item: PreviewItem, config: Config) -> bool:
+    """Toutes les catégories : le NFO embarqué couvre films, séries, livres et musique.
+
+    Pour les catégories TMDB (films/séries), le NFO ne sert que de repli quand
+    TMDB n'a rien trouvé (ou est désactivé) : la présentation part alors du .nfo
+    au lieu du gabarit automatique. Les fournisseurs réseau complètent pour
+    les livres/audio.
+    """
+    if config.meta_mode != "auto" or item.meta is None:
+        return False
+    if item.error and not item.error.startswith("attribut obligatoire manquant :"):
+        return False
+    slug = (item.category_slug or "").lower()
+    if tmdb.category_wants_tmdb(slug, config.tmdb_categories):
+        # Repli NFO seulement si TMDB n'a rien produit : pas de note, erreur,
+        # ou « aucune fiche » (une fiche trouvée ou fournie par le CSV prime).
+        tmdb_failed = (not item.tmdb_note) or "aucune fiche" in item.tmdb_note or item.tmdb_note.startswith("TMDB : HTTP") or "injoignable" in item.tmdb_note
+        return tmdb_failed and item.nfo is not None
+    return True
+
+
+def apply_meta(item: PreviewItem, config: Config) -> None:
+    """Complète avec sa fiche (NFO > ASIN/iTunes > BnF > Open Library).
+
+    Comme pour TMDB, une description écrite par l'utilisateur (CSV ou .txt)
+    reste prioritaire : seules les descriptions issues du gabarit sont remplacées.
+    """
+    if not _can_enrich_meta(item, config):
+        return
+    release_name = item.meta.name or item.path.stem
+    nfo_text = attrs.read_nfo_text(item.nfo) if item.nfo is not None else ""
+    try:
+        match, note = meta_module.lookup(release_name, nfo_text)
+    except meta_module.MetaError as exc:
+        item.meta_note = f"métadonnées : {exc}"
+        return
+    if match is None:
+        item.meta_note = f"métadonnées : {note}"
+        return
+    item.meta_match = match
+    main_file = ""
+    if item.meta is not None:
+        principal = attrs.main_media_file(seed._file_paths(item.meta, item.meta.path.parent))
+        main_file = principal.name if principal is not None else ""
+    if _is_template_description(item, config):
+        # Fiche NFO seule : PAS de gabarit « Publication importée… » ni de taille/fichiers.
+        item.description = match.description(release_name, human_size(item.meta.size), item.meta.file_count, main_file)[
+            :DESCRIPTION_MAX_LENGTH
+        ]
+    item.meta_note = note
 
 
 def apply_site_tmdb(item: PreviewItem, config: Config) -> None:
@@ -2914,6 +3032,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 override = overrides.get("hash:" + item.meta.info_hash.lower()) or find_override(relative, overrides)
                 validate_preview_category(item, config, override, args.category, catalog)
         apply_site_tmdb(item, config)
+        apply_meta(item, config)
         items.append(item)
 
     if config.tmdb_mode == "site" and not dry_run:
