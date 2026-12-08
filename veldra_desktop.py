@@ -1422,6 +1422,8 @@ class Backend(QObject):
             self.scan_cancel.set()
             self.log("Arrêt de l'analyse demandé…", "warn")
 
+    _pack_dir_cache: dict = {}  # root_name (norm) -> chemin distant du pack, mis en cache entre les torrents du scan
+
     def _fetch_remote_nfo(self, meta, relative_parent: tuple[str, ...], origin_dirs) -> Optional[Path]:
         """Télécharge le .nfo du pack depuis la seedbox (data_dir ou origine sftp:)."""
         import posixpath
@@ -1451,31 +1453,47 @@ class Backend(QObject):
         if remote_data:
             root = posixpath.normpath(remote_data)
             target_norm = core.attrs.norm(meta.root_name)
-            try:
-                with self.seedbox.lock:
-                    session = self.seedbox.require()
+            # Cache par root_name normalisé : un même pack (série, tome suivant…)
+            # ne déclenche plus de re-scan SFTP de data_dir à chaque torrent.
+            cached_pack = self._pack_dir_cache.get(target_norm)
+            if cached_pack:
+                bases.insert(0, cached_pack)
+            else:
+                try:
+                    with self.seedbox.lock:
+                        session = self.seedbox.require()
 
-                    def scan_dir(folder: str, depth: int) -> None:
-                        if depth > 2:
-                            return
-                        try:
-                            entries = session.entries(folder)
-                        except (OSError, ValueError, EOFError):
-                            return
-                        for entry in entries:
-                            if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
-                                continue
-                            sub = posixpath.join(folder, entry.filename)
-                            if core.attrs.norm(entry.filename) and core.attrs.norm(entry.filename) in target_norm:
-                                # ce dossier EST le pack (ou en fait partie)
-                                if sub not in bases:
-                                    bases.append(sub)
-                            if depth < 2:
-                                scan_dir(sub, depth + 1)
+                        def scan_dir(folder: str, depth: int) -> str:
+                            if depth > 2:
+                                return ""
+                            try:
+                                entries = session.entries(folder)
+                            except (OSError, ValueError, EOFError):
+                                return ""
+                            for entry in entries:
+                                if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
+                                    continue
+                                sub = posixpath.join(folder, entry.filename)
+                                n = core.attrs.norm(entry.filename)
+                                if n and n in target_norm and len(n) >= len(target_norm) // 2:
+                                    # ce dossier EST le pack
+                                    if sub not in bases:
+                                        bases.append(sub)
+                                    return sub
+                            for entry in entries:
+                                if stat_mod.S_ISDIR(entry.st_mode) and valid_segment(entry.filename) and depth < 2:
+                                    found = scan_dir(posixpath.join(folder, entry.filename), depth + 1)
+                                    if found:
+                                        return found
+                            return ""
 
-                    scan_dir(root, 0)
-            except (OSError, ValueError, EOFError):
-                pass
+                        found = scan_dir(root, 0)
+                        if found:
+                            self._pack_dir_cache[target_norm] = found
+                            if len(self._pack_dir_cache) > 256:
+                                self._pack_dir_cache.clear()
+                except (OSError, ValueError, EOFError):
+                    pass
         # Répertoire temporaire dédié (PAS self.stage : il contient les .torrent
         # stagés quand on scanne un dossier distant).
         nfo_stage = tempfile.TemporaryDirectory(prefix="veldra-nfo-")

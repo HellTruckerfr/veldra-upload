@@ -178,13 +178,30 @@ class SftpSession:
             raise SftpError("Le dossier distant est introuvable.")
         return canonical
 
-    def entries(self, folder: str) -> list[Any]:
+    _entries_cache: dict = {}
+
+    def entries(self, folder: str, *, cache: bool = True) -> list[Any]:
+        # Cache des listings (TTL court) : le scan analyse des dizaines de packs
+        # dans les mêmes dossiers ; sans cache, chaque torrent refait un
+        # listdir SFTP par niveau exploré. `cache=False` pour les parcours qui
+        # modifient le contenu (stage_torrents écrit dans la destination locale,
+        # pas sur le distant, mais on reste prudent sur les lectures métier).
+        import time as _time
+        if cache:
+            cached = self._entries_cache.get(folder)
+            if cached is not None and _time.monotonic() - cached[0] < 60:
+                return cached[1]
         entries = []
         for entry in self.client.listdir_iter(folder, read_aheads=4):
             if len(entries) >= MAX_ENTRIES:
                 raise SftpError("Le dossier distant contient trop d’entrées.")
             entries.append(entry)
-        return sorted(entries, key=lambda entry: entry.filename.casefold())
+        result = sorted(entries, key=lambda entry: entry.filename.casefold())
+        if cache:
+            if len(self._entries_cache) > 512:
+                self._entries_cache.clear()
+            self._entries_cache[folder] = (_time.monotonic(), result)
+        return result
 
     def folders(self, folder: str) -> tuple[str, list[str]]:
         canonical = self.directory(folder)
@@ -435,6 +452,7 @@ class SftpSession:
     def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int = 0, *, cancel=None) -> list[Path]:
         """Copie uniquement les métadonnées .torrent et leurs annexes associées."""
         root = self.directory(folder)
+        self._entries_cache.pop(root, None)  # ce parcours lit ET le contenu change côté local
         staged: list[Path] = []
         visited = 0
         total = 0
