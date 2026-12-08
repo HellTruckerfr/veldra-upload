@@ -76,9 +76,22 @@ def source_tokens(value):
     return {normalize_source(m.group()) for m in re.finditer(SOURCE_PATTERN, str(value), re.I)} - {""}
 
 
+def resolved(path):
+    """Chemin complet, même là où le disque ne sait pas le résoudre.
+
+    Certains volumes Windows — lecteurs réseau, montages rclone ou WinFsp —
+    refusent la résolution du chemin final (WinError 1005, « le volume ne
+    contient pas de système de fichiers connu »). Le chemin absolu suffit.
+    """
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
 def source_identity(path, before):
     # Ignore filename when the filesystem supplies a persistent file ID.
-    location = "" if before[1] else str(path.resolve())
+    location = "" if before[1] else str(resolved(path))
     return hashlib.sha256(repr((location, before)).encode()).hexdigest()
 
 
