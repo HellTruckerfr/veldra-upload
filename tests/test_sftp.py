@@ -74,7 +74,8 @@ class SftpTests(unittest.TestCase):
         transport = Mock()
         transport.get_remote_server_key.return_value.asbytes.return_value = b'fixture'
         module = SimpleNamespace(Transport=Mock(return_value=transport), SSHException=OSError, SFTPClient=Mock())
-        with patch.dict('sys.modules', {'paramiko': module}), patch('socket.create_connection'):
+        # veldra_sftp a déjà importé paramiko : on patche sa référence, pas sys.modules.
+        with patch.object(sftp, 'paramiko', module), patch('socket.create_connection'):
             with self.assertRaises(sftp.FingerprintRequired):
                 sftp.connect('example.invalid', 22, 'user', 'test-secret', '')
             with self.assertRaises(sftp.SftpError):
@@ -96,7 +97,7 @@ class SftpTests(unittest.TestCase):
         module = SimpleNamespace(Transport=Mock(return_value=transport), SSHException=OSError,
                                  BadAuthenticationType=BadAuth, AuthenticationException=AuthError, SFTPClient=provider)
         fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(b'fixture').digest()).decode().rstrip('=')
-        with patch.dict('sys.modules', {'paramiko': module}), patch('socket.create_connection'):
+        with patch.object(sftp, 'paramiko', module), patch('socket.create_connection'):
             session = sftp.connect('example.invalid', 22, 'user', 'test-secret', fingerprint)
             self.assertEqual(session.home, '/home')
             transport.auth_interactive.assert_called_once()

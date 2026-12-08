@@ -20,12 +20,12 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-import veldra_upload as core
 from unittest.mock import patch
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import veldra_upload as core  # noqa: E402
 import veldra_applogin as applogin  # noqa: E402
 import veldra_create as create  # noqa: E402
 import veldra_system as system  # noqa: E402
@@ -297,6 +297,44 @@ class BackendTests(unittest.TestCase):
         updated = [e for e in events if e["type"] == "row_updated"][-1]["row"]
         self.assertEqual(updated["title"], "Les Gardiens du Phare (2023)")
         self.assertTrue(updated["manual"])
+
+        self.assertIn("error", json.loads(backend.publishPrepare()))
+
+    def test_audiobook_nfo_found_via_data_dir_and_shown_in_editor(self) -> None:
+        """Scénario réel : .torrent dans Downloads, pack + .nfo (nommé d'après le
+        .m4b) dans Bibliotheque ; data_dir = Bibliotheque. La fiche NFO doit
+        apparaître dans « Corriger » et la catégorie doit être livres-bd."""
+        root = Path(self.tmp.name)
+        downloads = root / "dl-torrents"
+        downloads.mkdir(exist_ok=True)
+        lib = root / "Biblio-test"
+        pack_name = "A.F.Tognoni.Gamma.212.T01.Separation.2024.FRENCH.M4B.128kbps-HellTrucker"
+        pack = lib / pack_name
+        pack.mkdir(parents=True, exist_ok=True)
+        (pack / (pack_name + ".m4b")).write_bytes(b"\x00" * 200_000)
+        (pack / (pack_name + ".nfo")).write_text(
+            "<movie><title>Séparation</title><plot>Résumé NFO.</plot><year>2024</year></movie>",
+            encoding="utf-8",
+        )
+        create.create_torrent(pack, downloads, "", private=True)
+
+        backend, events = self.make_backend()
+        backend.startScan(json.dumps({
+            "folder": str(downloads), "data_dir": str(lib), "seed_mode": "off",
+            "visibility": "all",
+        }))
+        done = self.pump_until(backend, events, "scan_done")
+        self.assertEqual(done["done"], 1)
+        rows = [row for event in events if event["type"] == "rows" for row in event["rows"]]
+        row = rows[0]
+        self.assertEqual(row["category"], "livres-bd")
+        editor = json.loads(backend.editor(row["id"]))
+        self.assertIsNotNone(editor["meta"], f"fiche NFO absente de l'éditeur : {editor}")
+        self.assertEqual(editor["meta"]["source"], "NFO")
+        self.assertEqual(editor["meta"]["title"], "Séparation")
+        self.assertIn("Résumé NFO.", editor["meta"]["description"])
+        self.assertIn("Titre : Séparation", editor["meta"]["description"])
+        self.assertNotIn("Publication importée", editor["meta"]["description"])  # fiche seule
 
         self.assertIn("error", json.loads(backend.publishPrepare()))
 

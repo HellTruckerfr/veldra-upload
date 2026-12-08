@@ -93,7 +93,10 @@ function start() {
     };
     setTimeout(finish, minBoot);
     $("#boot").addEventListener("click", () => { if (performance.now() > 900) endBoot(); });
-    if (S.seedbox?.auto_connect && S.seedbox.has_password) send("seedboxConnectSaved");
+    // Ne connecte la seedbox que si elle est configurée ET a un mot de passe ET une empreinte
+    if (S.seedbox?.auto_connect && S.seedbox.has_password && S.seedbox.fingerprint && S.seedbox.host) {
+        send("seedboxConnectSaved");
+    }
     if (S.check_updates) setTimeout(() => send("checkUpdate", false), 4000);
 }
 
@@ -297,6 +300,25 @@ function wireDesk() {
         const chosen = await call("pickFolder", "Dossier contenant les fichiers .torrent", S.folder || "");
         if (chosen) { setFolder(chosen, true); await openDir(chosen); }
     });
+    $("#pick-folder-remote").addEventListener("click", async () => {
+        const chosen = await pickRemote("Seedbox : dossier contenant les fichiers .torrent", isRemote(S.folder) ? S.folder : "");
+        if (chosen) { setFolder(chosen, true); await openDir(chosen); }
+    });
+    const deskData = $("#desk-data");
+    deskData.value = S.data_dir_manual ? S.data_dir : "";
+    deskData.addEventListener("input", () => {
+        const v = deskData.value.trim();
+        if (v) { S.data_dir = v; S.data_dir_manual = true; send("setPref", "data_dir", JSON.stringify(v)); send("setPref", "data_dir_manual", "true"); }
+        else if (S.data_dir_manual) { S.data_dir = ""; S.data_dir_manual = false; send("setPref", "data_dir", '""'); send("setPref", "data_dir_manual", "false"); }
+    });
+    $("#desk-data-pick").addEventListener("click", async () => {
+        const chosen = await call("pickFolder", "Dossier des données (médias, .nfo, metadata.json)", deskData.value || S.folder || "");
+        if (chosen) { deskData.value = chosen; deskData.dispatchEvent(new Event("input", { bubbles: true })); }
+    });
+    $("#desk-data-remote").addEventListener("click", async () => {
+        const chosen = await pickRemote("Seedbox : dossier des données à seeder", isRemote(deskData.value) ? deskData.value : "");
+        if (chosen) { deskData.value = chosen; deskData.dispatchEvent(new Event("input", { bubbles: true })); }
+    });
     $("#scan").addEventListener("click", () => startScan(ui.explorer.path || S.folder));
     $("#open-options").addEventListener("click", optionsModal);
     $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
@@ -393,9 +415,11 @@ function scanOptions() {
     };
 }
 
+function deskDataValue() { const el = $("#desk-data"); return el ? el.value.trim() : (S.data_dir_manual ? S.data_dir : ""); }
+
 function startScan(folder = S.folder, overrides = {}) {
     if (!folder) { toast("Choisissez d'abord le dossier qui contient vos .torrent.", "warn"); return; }
-    const dataFolder = overrides.data_dir || (S.data_dir_manual ? S.data_dir : folder);
+    const dataFolder = overrides.data_dir || deskDataValue() || (S.data_dir_manual ? S.data_dir : folder);
     if ((isRemote(folder) || isRemote(dataFolder)) && !S.seedbox?.connected) {
         toast("Ce dossier est sur la seedbox : connectez-la d'abord.", "warn", [["Connecter", () => seedboxModal()]]);
         return;
@@ -509,12 +533,28 @@ async function editRow(id) {
         .concat(data.categories.map((c) => `<option value="${esc(c.slug)}"${c.slug === state.category ? " selected" : ""}>${esc(c.label)}</option>`)).join("");
     const m = modal({
         wide: true,
-        title: `Corriger « ${data.file} »`,
+        title: `Corriger « ${data.file.replace(/\.torrent$/i, "")} »`,
         body: `${data.connected ? "" : `<p class="notice notice--warn" style="margin:0">Connectez-vous pour voir les catégories et attributs réels du site.</p>`}
             <label class="field"><span class="field__label">Titre</span><input class="input" id="e-title" value="${esc(data.title)}"></label>
             <label class="field"><span class="field__label">Catégorie</span><select class="input" id="e-cat">${catOptions}</select></label>
             <div class="groups" id="e-groups"></div>
             <label class="field"><span class="field__label">Description (laissez-la telle quelle pour garder l'automatique)</span><textarea class="input" id="e-desc">${esc(data.description)}</textarea></label>
+            ${data.meta ? `
+            <details class="meta" id="e-meta" open>
+              <summary>Fiche trouvée : <strong>${esc(data.meta.title || data.meta.source)}</strong> <span class="pill">${esc(data.meta.note || data.meta.source)}</span></summary>
+              <div class="meta__body">
+                ${data.meta.authors?.length ? `<p><span class="field__label">Auteur(s)</span> ${esc(data.meta.authors.join(", "))}</p>` : ""}
+                ${data.meta.narrators?.length ? `<p><span class="field__label">Narrateur(s)</span> ${esc(data.meta.narrators.join(", "))}</p>` : ""}
+                ${data.meta.publisher ? `<p><span class="field__label">Éditeur</span> ${esc(data.meta.publisher)}</p>` : ""}
+                ${data.meta.year ? `<p><span class="field__label">Année</span> ${esc(String(data.meta.year))}</p>` : ""}
+                ${data.meta.isbn ? `<p><span class="field__label">ISBN</span> ${esc(data.meta.isbn)}</p>` : ""}
+                ${data.meta.asin ? `<p><span class="field__label">ASIN</span> ${esc(data.meta.asin)}</p>` : ""}
+                ${data.meta.duration_seconds ? `<p><span class="field__label">Durée</span> ${(() => { const s = Math.round(data.meta.duration_seconds); const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h}h${String(m).padStart(2, "0")}` : `${m} min`; })()}</p>` : ""}
+                ${data.meta.genres?.length ? `<p><span class="field__label">Genres</span> ${esc(data.meta.genres.slice(0, 6).join(", "))}</p>` : ""}
+                ${data.meta.overview ? `<p><span class="field__label">Résumé</span></p><pre class="meta__overview">${esc(data.meta.overview)}</pre>` : ""}
+                <button type="button" class="btn btn--ghost" id="e-meta-gen">Générer la description depuis la fiche</button>
+              </div>
+            </details>` : `<p class="muted" style="margin:0">Aucun .nfo trouvé pour ce fichier (à côté du .torrent, dans le pack du dossier des données, ou dans le dossier d'origine mémorisé à la création).</p>`}
             <label class="check"><input type="checkbox" id="e-rule"><span>Appliquer ces attributs à l'avenir aux titres contenant :</span></label>
             <input class="input" id="e-rule-text" placeholder="ex. MULTi.1080p" disabled>
             <p class="form-error" id="e-error" hidden></p>`,
@@ -554,6 +594,14 @@ async function editRow(id) {
     };
     $("#e-cat", m).addEventListener("change", renderGroups);
     $("#e-rule", m).addEventListener("change", () => { $("#e-rule-text", m).disabled = !$("#e-rule", m).checked; });
+    if (data.meta && $("#e-meta-gen", m)) {
+        $("#e-meta-gen", m).addEventListener("click", () => {
+            const box = $("#e-desc");
+            box.value = data.meta.description || "";
+            box.dispatchEvent(new Event("input", { bubbles: true }));
+            toast("Description générée depuis la fiche.", "ok");
+        });
+    }
     renderGroups();
 }
 
@@ -734,21 +782,28 @@ function createModal({ source = "", each = false, output = "", integral = false 
     if (ui.status.creating) { toast("Une création est déjà en cours.", "warn"); return; }
     const remote = isRemote(source);
     const sb = S.seedbox || {};
-    const ru = S.client?.type === "rutorrent" && S.client?.has_password;
-    const methods = [["local", "Sur ce PC"], ["audiobooks", "Livres audio en lot"], ["qbittorrent", "Sur la seedbox avec qBittorrent"], ["seedbox", "Sur la seedbox (SFTP)"], ["rutorrent", "Sur la seedbox avec ruTorrent"]];
+    const ru = S.client_create?.type === "rutorrent" && S.client_create?.has_password;
+    const methods = [["local", "Sur ce PC"], ["batch", "Création en lot"], ["seedbox", "Sur la seedbox (SFTP)"], ["rutorrent", "Sur la seedbox avec ruTorrent"]];
     const m = modal({
         wide: true,
         title: "Créer des .torrent",
         body: `
         <div class="segmented" id="c-method">${methods.map(([k, l]) => `<button type="button" data-m="${k}">${esc(l)}</button>`).join("")}</div>
         <p class="field__help" id="c-method-help"></p>
+        <label class="field" id="c-batch-type-row" hidden><span class="field__label">Type de contenu</span>
+            <select class="input" id="c-batch-type">
+                <option value="series">Séries / Saisons</option>
+                <option value="audiobooks">Livres audio</option>
+                <option value="ebooks">Ebooks</option>
+                <option value="movies">Films</option>
+            </select></label>
         <label class="field"><span class="field__label">Contenu à partager</span>
             <span class="inline-pick"><input class="input" id="c-src" value="${esc(source || (remote ? "" : S.data_dir || ""))}" spellcheck="false">
             <button type="button" class="btn btn--ghost btn--sm" id="c-file">Fichier…</button><button type="button" class="btn btn--ghost btn--sm" id="c-dir">Dossier…</button></span></label>
         <label class="check" id="c-each-row"><input type="checkbox" id="c-each"${each ? " checked" : ""}><span>Un .torrent pour chaque fichier ou sous-dossier de ce dossier</span></label>
-        <label class="check"><input type="checkbox" id="c-integral"${integral ? " checked" : ""}><span>Ce dossier contient une série intégrale (tous les épisodes)</span></label>
-        <label class="field"><span class="field__label">Enregistrer les .torrent dans</span>
-            <span class="inline-pick"><input class="input" id="c-out" value="${esc(output || (remote ? parentOf(source) : (isRemote(S.folder) ? "" : S.folder || "")))}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="c-out-pick">Choisir…</button></span></label>
+        <label class="check" id="c-integral-row"><input type="checkbox" id="c-integral"${integral ? " checked" : ""}><span>Ce dossier contient une série intégrale (tous les épisodes)</span></label>
+        <label class="field"><span class="field__label">Enregistrer les .torrent dans${!output && S.create_output ? ' <small style="color:var(--faint)">(chemin par défaut des Paramètres)</small>' : ""}</span>
+            <span class="inline-pick"><input class="input" id="c-out" value="${esc(output || S.create_output || (remote ? parentOf(source) : (isRemote(S.folder) ? "" : S.folder || "")))}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="c-out-pick">Choisir…</button><button type="button" class="btn btn--ghost btn--sm" id="c-out-remote"><svg><use href="#i-server"/></svg>Seedbox…</button></span></label>
         <label class="check" id="c-private-row"><input type="checkbox" id="c-private" checked><span>Torrent privé (recommandé pour Veldra)</span></label>
         <div id="c-announce-row" hidden><label class="field"><span class="field__label">Adresse d'annonce (vous n'êtes pas connecté)</span><input class="input" id="c-announce" type="password" spellcheck="false" placeholder="https://…/announce"></label></div>
         <label class="field" id="c-client-source-row" hidden><span class="field__label">Chemin vu par qBittorrent (facultatif, pour Docker)</span><input class="input" id="c-client-source" spellcheck="false" placeholder="/downloads/Livre"></label>
@@ -758,37 +813,55 @@ function createModal({ source = "", each = false, output = "", integral = false 
     });
     m.dataset.kind = "create";
     m._integral = integral;
+    m._batchType = "series"; // Type de lot par défaut
     $("#c-integral", m).onchange = () => { m._integral = $("#c-integral", m).checked; if (m._integral) $("#c-each", m).checked = false; };
     $("#c-each", m).onchange = () => { if ($("#c-each", m).checked) { $("#c-integral", m).checked = false; m._integral = false; } };
-    let method = remote ? "seedbox" : "local";
+    $("#c-batch-type", m).onchange = () => { m._batchType = $("#c-batch-type", m).value; sync(); };
+    let method = remote ? "seedbox" : (S.client_create?.type === "rutorrent" && S.client_create?.has_password && isRemote(S.create_output || "") ? "rutorrent" : "local");
     const helps = {
         local: "Les fichiers sont lus sur cet ordinateur.",
-        audiobooks: "Sélectionnez la racine Audiobooks. Un torrent par dossier de livre, avec les chemins auteur et série conservés.",
-        qbittorrent: "Utilise la connexion qBittorrent mémorisée dans Envoyer au client et calcule le torrent sur la seedbox.",
+        batch: "Création en lot : un torrent par sous-dossier, avec préservation de l'arborescence.",
         seedbox: sb.connected ? `Le .torrent est calculé en lisant les fichiers sur ${sb.label} : rien n'est téléchargé.` : "Connectez d'abord la seedbox (explorateur, à droite).",
-        rutorrent: ru ? "ruTorrent calcule le .torrent sur la Seedbox pour un fichier ou un dossier." : "Mémorisez d'abord votre connexion ruTorrent dans « Envoyer au client ».",
+        rutorrent: ru ? "ruTorrent calcule le .torrent sur la Seedbox pour un fichier ou un dossier." : "Mémorisez d'abord votre connexion ruTorrent dans Paramètres → Clients BitTorrent (rôle « Création »).",
+    };
+    const batchHelps = {
+        series: "Sélectionnez le dossier de la série. Un torrent par sous-dossier (saison), arborescence conservée.",
+        audiobooks: "Sélectionnez la racine Audiobooks. Un torrent par dossier de livre, avec les chemins auteur et série conservés.",
+        ebooks: "Sélectionnez le dossier racine. Un torrent par sous-dossier d'ebook, arborescence conservée.",
+        movies: "Sélectionnez le dossier racine. Un torrent par sous-dossier de film, arborescence conservée.",
     };
     const sync = () => {
         $$("#c-method button", m).forEach((b) => b.classList.toggle("is-on", b.dataset.m === method));
-        $("#c-method-help", m).textContent = helps[method];
-        const local = ["local", "audiobooks"].includes(method);
-        $("#c-each-row", m).hidden = method !== "local";
-        $("#c-client-source-row", m).hidden = method !== "qbittorrent";
-        $("#c-integral", m).closest("label").hidden = method === "audiobooks";
-        $("#c-private-row", m).hidden = !local;
+        const isBatch = method === "batch";
+        const local = ["local", "batch"].includes(method);
+
+        // Afficher/masquer et mettre à jour le texte d'aide
+        $("#c-batch-type-row", m).hidden = !isBatch;
+        if (isBatch) {
+            $("#c-method-help", m).textContent = batchHelps[m._batchType] || batchHelps.series;
+        } else {
+            $("#c-method-help", m).textContent = helps[method];
+        }
+
+        // Les deux checkboxes sont toujours visibles maintenant, sauf pour le mode batch où on affiche aussi
+        $("#c-each-row", m).hidden = false;
+        $("#c-integral-row", m).hidden = ["seedbox", "rutorrent"].includes(method);
+        $("#c-client-source-row", m).hidden = true;
+        $("#c-private-row", m).hidden = !local && method !== "seedbox";
         $("#c-announce-row", m).hidden = local || ui.connected;
         $("#c-announce-note", m).hidden = !local && !ui.connected;
         if (!local && !isRemote($("#c-src", m).value)) $("#c-src", m).value = "";
-        if (!local && !isRemote($("#c-out", m).value)) $("#c-out", m).value = "";
+        if (!local && !isRemote($("#c-out", m).value) && S.create_output) $("#c-out", m).value = S.create_output;  // le défaut seedbox s'applique aux méthodes distantes
         if (local && isRemote($("#c-src", m).value)) $("#c-src", m).value = "";
         if (local && isRemote($("#c-out", m).value)) $("#c-out", m).value = "";
     };
     $$("#c-method button", m).forEach((b) => b.onclick = () => { method = b.dataset.m; sync(); });
     sync();
     const go = async (withoutAnnounce) => {
-        if (!["local", "audiobooks"].includes(method) && !sb.connected) { seedboxModal(); return; }
+        if (!["local", "batch"].includes(method) && !sb.connected) { seedboxModal(); return; }
+        const actualMethod = method === "batch" ? m._batchType : method;
         const options = {
-            method, source: $("#c-src").value.trim(), each: !m._integral && $("#c-each").checked, output: $("#c-out").value.trim(),
+            method: actualMethod, source: $("#c-src").value.trim(), each: !m._integral && $("#c-each").checked, output: $("#c-out").value.trim(),
             client_source: $("#c-client-source", m).value.trim(),
             private: $("#c-private").checked, without_announce: withoutAnnounce, announce: $("#c-announce").value.trim(),
         };
@@ -796,7 +869,7 @@ function createModal({ source = "", each = false, output = "", integral = false 
         const button = $(".btn--primary", m);
         button.disabled = true;
         try {
-            const inventory = await previewContent(options.source, method, options.each && method === "local");
+            const inventory = await previewContent(options.source, actualMethod, options.each);
             if (!m.isConnected) return;
             if (inventory.error) { alertModal("Aperçu impossible", inventory.error); return; }
             contentModal(inventory, "Vérifier le contenu avant création", [["Retour"], ["Confirmer la création", () => send("createStart", JSON.stringify(options)), "primary"]]);
@@ -804,15 +877,19 @@ function createModal({ source = "", each = false, output = "", integral = false 
     };
     m._go = go;
     $("#c-file", m).onclick = async () => {
-        const c = ["local", "audiobooks"].includes(method) ? await call("pickFile", "Fichier à partager", "") : await pickRemote("Seedbox : fichier à partager", $("#c-src").value, true);
+        const c = ["local", "batch"].includes(method) ? await call("pickFile", "Fichier à partager", "") : await pickRemote("Seedbox : fichier à partager", $("#c-src").value, true);
         if (c) $("#c-src").value = c;
     };
     $("#c-dir", m).onclick = async () => {
-        const c = ["local", "audiobooks"].includes(method) ? await call("pickFolder", "Dossier à partager", $("#c-src").value) : await pickRemote("Seedbox : dossier à partager", $("#c-src").value);
+        const c = ["local", "batch"].includes(method) ? await call("pickFolder", "Dossier à partager", $("#c-src").value) : await pickRemote("Seedbox : dossier à partager", $("#c-src").value);
         if (c) $("#c-src").value = c;
     };
     $("#c-out-pick", m).onclick = async () => {
-        const c = ["local", "audiobooks"].includes(method) ? await call("pickFolder", "Dossier des .torrent", $("#c-out").value) : await pickRemote("Seedbox : où enregistrer le .torrent", $("#c-out").value || parentOf($("#c-src").value || sb.home));
+        const c = ["local", "batch"].includes(method) ? await call("pickFolder", "Dossier des .torrent", $("#c-out").value) : await pickRemote("Seedbox : où enregistrer le .torrent", $("#c-out").value || parentOf($("#c-src").value || sb.home));
+        if (c) $("#c-out").value = c;
+    };
+    $("#c-out-remote", m).onclick = async () => {
+        const c = await pickRemote("Seedbox : où enregistrer le .torrent", isRemote($("#c-out").value) ? $("#c-out").value : "");
         if (c) $("#c-out").value = c;
     };
 }
@@ -835,6 +912,13 @@ function refreshSeedbox(state) {
     setFolder(S.folder);
     const label = $("#menu-seedbox");
     if (label) label.textContent = S.seedbox?.connected ? `Seedbox : ${S.seedbox.label}` : "Connecter une seedbox";
+    // Bouton de reconnexion dans la barre des tâches quand la session SFTP est tombée.
+    const task = $("#task-seedbox");
+    if (task) {
+        const wasConfigured = S.seedbox?.host && S.seedbox?.has_password && S.seedbox?.fingerprint;
+        task.hidden = !(wasConfigured && !S.seedbox?.connected);
+        if (!task.hidden) $("#task-seedbox-label").textContent = `Seedbox (${S.seedbox.label || S.seedbox.host})`;
+    }
     renderPlaces();
 }
 
@@ -905,6 +989,7 @@ function seedboxEvent(e) {
         refreshSeedbox(e.seedbox);
         if (isRemote(ui.explorer.path)) openDir(S.explorer_local || "");
         if (e.state === "forgotten") toast("Connexion à la seedbox oubliée.", "ok");
+        else if (!m) toast("Seedbox déconnectée (session expirée). Utilisez le bouton « Seedbox » de la barre des tâches pour vous reconnecter.", "warn", [["Reconnecter", () => send("seedboxConnectSaved")]], 9000);
     }
 }
 
@@ -953,7 +1038,7 @@ function clientModal(onlyId) {
     const readable = rows.filter((r) => r.editable).map((r) => r.id);
     const selected = onlyId ?? ui.selected;
     if (!readable.length) { toast("Analysez d'abord un dossier de .torrent.", "warn"); return; }
-    const c = S.client || {};
+    const c = S.client_send || {};
     const types = Object.entries(c.types || {}).map(([k, v]) => `<option value="${k}"${k === (c.type || "qbittorrent") ? " selected" : ""}>${esc(v)}</option>`).join("");
     const data = S.data_dir || "";
     const m = modal({
@@ -982,13 +1067,13 @@ function clientModal(onlyId) {
         <label class="check"><input type="checkbox" id="k-remember"${c.remember ? " checked" : ""}><span>Mémoriser cette connexion <em>${esc(S.storage)}</em></span></label>
         <div id="k-progress" hidden><div class="bigbar"><i id="k-bar"></i></div><p id="k-text" style="margin-top:8px"></p></div>`,
         actions: [
-            ...(c.address ? [["Oublier la connexion", () => { send("clientForget"); }, "ghost left"]] : []),
+            ...(c.address ? [["Oublier la connexion", () => { send("clientForget", JSON.stringify("send")); }, "ghost left"]] : []),
             ["Fermer"],
             ["Envoyer", () => {
                 const ids = scope === "one" ? [selected] : scope === "ready" ? ready : readable;
                 if (!ids.length) { toast("Aucun torrent prêt : choisissez « Tous les lisibles ».", "warn"); return false; }
                 send("clientSend", JSON.stringify({
-                    ids, type: $("#k-type", m).value, address: $("#k-addr", m).value.trim(), username: $("#k-user", m).value.trim(),
+                    ids, role: "send", type: $("#k-type", m).value, address: $("#k-addr", m).value.trim(), username: $("#k-user", m).value.trim(),
                     password: $("#k-pass", m).value, folder: $("#k-folder", m).value.trim(), automatic: $("#k-auto", m).checked, remember: $("#k-remember", m).checked,
                 }));
                 return false;
@@ -1412,6 +1497,12 @@ function wireTaskbar() {
     $("#journal-close").onclick = () => toggleJournal(false);
     $("#sitewin-close").onclick = closeSiteWindow;
     $("#update-pill").onclick = () => ui.pendingUpdate && updateModal(ui.pendingUpdate);
+    $("#task-seedbox").onclick = () => {
+        if (S.seedbox?.connected) { openDir(S.seedbox.home); return; }
+        toast("Reconnexion à la seedbox…", "info");
+        send("seedboxConnectSaved");
+    };
+    $("#task-settings").onclick = () => settingsModal();
 }
 
 function closeMenu() { $("#start-menu").hidden = true; $("#start").classList.remove("is-on"); }
@@ -1478,7 +1569,16 @@ function settingsModal() {
             ${row("p-theme", "Thème clair", "Sinon, le thème sombre « Nuit Veldra ».", S.theme === "light")}
             </div>
             <div class="row"><button class="btn btn--ghost btn--sm" id="p-forget"${S.remember_token ? "" : " disabled"}>Oublier le jeton mémorisé</button>
-            <button class="btn btn--ghost btn--sm" id="p-site">Adresse du site…</button></div>`,
+            <button class="btn btn--ghost btn--sm" id="p-site">Adresse du site…</button></div>
+            <h4 class="modal__sub">Création des .torrent</h4>
+            <div class="field"><span class="field__label">Dossier par défaut où enregistrer les .torrent créés</span>
+                <span class="inline-pick"><input class="input" id="p-create-out" value="${esc(S.create_output || "")}" spellcheck="false" placeholder="Laisser vide : le dossier de la source">
+                <button type="button" class="btn btn--ghost btn--sm" id="p-create-out-pick">Choisir…</button>
+                <button type="button" class="btn btn--ghost btn--sm" id="p-create-out-remote"><svg><use href="#i-server"/></svg>Seedbox…</button></span>
+                <span class="field__help">Pré-rempli dans la fenêtre « Créer », modifiable à chaque création.</span></div>
+            <h4 class="modal__sub">Clients BitTorrent</h4>
+            ${clientPrefBlock("send", "Envoi des .torrent", "« Envoyer au client » ajoute les .torrent à ce client.", S.client_send)}
+            ${clientPrefBlock("create", "Création sur la seedbox", "ruTorrent / qBittorrent calcule le .torrent sur la seedbox.", S.client_create)}`,
         actions: [["Fermer", null, "primary"]],
     });
     $("#p-full", m).onchange = (e) => setPref("fullscreen_on_start", e.target.checked);
@@ -1488,6 +1588,50 @@ function settingsModal() {
     $("#p-theme", m).onchange = (e) => applyTheme(e.target.checked ? "light" : "dark", true);
     $("#p-forget", m).onclick = () => { send("forgetToken"); closeModal(m); };
     $("#p-site", m).onclick = () => { closeModal(m); siteAddressModal(); };
+    const saveCreateOut = () => setPref("create_output", $("#p-create-out", m).value.trim(), "Dossier de création enregistré.");
+    $("#p-create-out", m).onchange = saveCreateOut;
+    $("#p-create-out-pick", m).onclick = async () => {
+        const c = await call("pickFolder", "Dossier par défaut des .torrent créés", $("#p-create-out", m).value);
+        if (c) { $("#p-create-out", m).value = c; saveCreateOut(); }
+    };
+    $("#p-create-out-remote", m).onclick = async () => {
+        const c = await pickRemote("Seedbox : dossier par défaut des .torrent créés", isRemote($("#p-create-out", m).value) ? $("#p-create-out", m).value : "");
+        if (c) { $("#p-create-out", m).value = c; saveCreateOut(); }
+    };
+    for (const role of ["send", "create"]) {
+        const c = role === "create" ? S.client_create : S.client_send;
+        $(`#p-cl-${role}-save`, m).onclick = () => {
+            send("clientSave", JSON.stringify(role), JSON.stringify({
+                type: $(`#p-cl-${role}-type`, m).value, address: $(`#p-cl-${role}-addr`, m).value.trim(),
+                username: $(`#p-cl-${role}-user`, m).value.trim(), password: $(`#p-cl-${role}-pass`, m).value,
+                remember: $(`#p-cl-${role}-remember`, m).checked,
+            }));
+        };
+        $(`#p-cl-${role}-forget`, m).onclick = () => send("clientForget", JSON.stringify(role));
+    }
+}
+
+function clientPrefBlock(role, title, help, c) {
+    c = c || {};
+    const types = Object.entries(c.types || { qbittorrent: "qBittorrent", transmission: "Transmission", rutorrent: "ruTorrent" })
+        .map(([k, v]) => `<option value="${k}"${k === (c.type || "qbittorrent") ? " selected" : ""}>${esc(v)}</option>`).join("");
+    return `<fieldset class="client-pref">
+        <legend>${esc(title)}</legend>
+        <p class="field__help">${esc(help)}</p>
+        <div class="grid2">
+            <label class="field"><span class="field__label">Client</span><select class="input" id="p-cl-${role}-type">${types}</select></label>
+            <label class="field"><span class="field__label">Adresse de l'interface Web</span><input class="input" id="p-cl-${role}-addr" value="${esc(c.address || "")}" placeholder="https://… ou http://localhost:8080" spellcheck="false"></label>
+        </div>
+        <div class="grid2">
+            <label class="field"><span class="field__label">Identifiant</span><input class="input" id="p-cl-${role}-user" value="${esc(c.username || "")}" spellcheck="false"></label>
+            <label class="field"><span class="field__label">Mot de passe</span><input class="input" id="p-cl-${role}-pass" type="password" placeholder="${c.has_password ? "Mot de passe mémorisé" : ""}"></label>
+        </div>
+        <div class="row">
+            <label class="check"><input type="checkbox" id="p-cl-${role}-remember"${c.remember ? " checked" : ""}><span>Mémoriser <em>${esc(S.storage)}</em></span></label>
+            <button class="btn btn--ghost btn--sm" id="p-cl-${role}-save">Enregistrer</button>
+            <button class="btn btn--ghost btn--sm" id="p-cl-${role}-forget"${c.address ? "" : " disabled"}>Oublier</button>
+        </div>
+    </fieldset>`;
 }
 
 function helpModal() {
@@ -1975,7 +2119,10 @@ function onEvent(e) {
         break;
     }
     case "seedbox": seedboxEvent(e); break;
-    case "client_state": S.client = e.client; toast("Connexion au client oubliée.", "ok"); break;
+    case "client_state":
+        if (e.role === "create") S.client_create = e.client; else S.client_send = e.client;
+        toast("Connexion au client oubliée.", "ok");
+        break;
     case "tool_started": case "tool_progress": case "tool_done": toolEvent(e); break;
     case "confirm_quit":
         modal({

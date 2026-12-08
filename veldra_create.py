@@ -115,6 +115,75 @@ def audiobook_folders(root: Path) -> list[Path]:
     return folders
 
 
+def series_folders(root: Path) -> list[Path]:
+    if not root.is_dir() or root.is_symlink():
+        raise CreateError("Choisissez le dossier de la série.")
+    folders = []
+    for current, dirs, names in os.walk(root):
+        path = Path(current)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (path / d).is_symlink())
+        if path != root and any(
+            not name.startswith(".") and not (path / name).is_symlink()
+            and Path(name).suffix.lower() in {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m4b", ".mp3"}
+            for name in names
+        ):
+            folders.append(path)
+            dirs.clear()
+    if not folders:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and not child.is_symlink():
+                folders.append(child)
+    if not folders:
+        raise CreateError("Aucun sous-dossier de saison ou d'épisode détecté.")
+    return folders
+
+
+def ebooks_folders(root: Path) -> list[Path]:
+    if not root.is_dir() or root.is_symlink():
+        raise CreateError("Choisissez le dossier racine des ebooks.")
+    folders = []
+    for current, dirs, names in os.walk(root):
+        path = Path(current)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (path / d).is_symlink())
+        if path != root and any(
+            not name.startswith(".") and not (path / name).is_symlink()
+            and Path(name).suffix.lower() in {".epub", ".pdf", ".mobi", ".azw", ".azw3", ".cbz", ".cbr"}
+            for name in names
+        ):
+            folders.append(path)
+            dirs.clear()
+    if not folders:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and not child.is_symlink():
+                folders.append(child)
+    if not folders:
+        raise CreateError("Aucun sous-dossier d'ebook détecté.")
+    return folders
+
+
+def movies_folders(root: Path) -> list[Path]:
+    if not root.is_dir() or root.is_symlink():
+        raise CreateError("Choisissez le dossier racine des films.")
+    folders = []
+    for current, dirs, names in os.walk(root):
+        path = Path(current)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (path / d).is_symlink())
+        if path != root and any(
+            not name.startswith(".") and not (path / name).is_symlink()
+            and Path(name).suffix.lower() in {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts"}
+            for name in names
+        ):
+            folders.append(path)
+            dirs.clear()
+    if not folders:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and not child.is_symlink():
+                folders.append(child)
+    if not folders:
+        raise CreateError("Aucun sous-dossier de film détecté.")
+    return folders
+
+
 def create_torrent(
     source: Path,
     destination_dir: Path,

@@ -14,6 +14,14 @@ from typing import Any
 
 import veldra_seed as seed
 
+# Import paramiko au niveau module pour PyInstaller
+try:
+    import paramiko
+    PARAMIKO_AVAILABLE = True
+except ImportError:
+    paramiko = None  # type: ignore
+    PARAMIKO_AVAILABLE = False
+
 MAX_ENTRIES = 20_000
 MAX_STAGE_BYTES = 256 * 1024 * 1024
 MAX_DEPTH = 32
@@ -35,10 +43,8 @@ def connect(host: str, port: int, username: str, password: str, fingerprint: str
         raise SftpError("Renseignez le serveur, le port, l’identifiant et le mot de passe SFTP.")
     if fingerprint and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
         raise SftpError("Empreinte attendue au format SHA256: suivi de 43 caractères.")
-    try:
-        import paramiko
-    except ImportError as exc:
-        raise SftpError("Installez la dépendance SFTP : python -m pip install -r requirements-sftp.txt") from exc
+    if paramiko is None:
+        raise SftpError("Installez la dépendance SFTP : python -m pip install -r requirements-sftp.txt")
 
     sock = None
     transport = None
@@ -108,11 +114,14 @@ def connect(host: str, port: int, username: str, password: str, fingerprint: str
                 sock.close()
 
 
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+
+
 def valid_segment(name: str, *, portable: bool = False) -> bool:
     if not name or name in (".", "..") or any(ord(char) < 32 or char in "/\\" for char in name):
         return False
     if portable and (any(char in '<>:"|?*' for char in name) or name.endswith((" ", ".")) or
-                     PureWindowsPath(name).is_reserved()):
+                     name.upper().split(".")[0] in RESERVED_NAMES):
         return False
     return True
 
@@ -198,7 +207,7 @@ class SftpSession:
                 raise seed.SeedError("données incomplètes sur la seedbox : " + posixpath.basename(path))
         return path
 
-    def creation_files(self, source: str, *, pack: bool, cancel=None, include_annexes: bool = False):
+    def creation_files(self, source: str, *, pack: bool, cancel=None, include_annexes: bool = False, library_root: str | None = None):
         """Inventaire des fichiers avant le calcul, sans lire les médias."""
         seed.check_cancel(cancel)
         parent = self.directory(posixpath.dirname(source))
@@ -208,6 +217,11 @@ class SftpSession:
         root = self.checked_path(parent, (name,), directory=pack)
         files = []
         visited = 0
+        relative_parts = ()
+        if library_root:
+            rel = posixpath.relpath(source, library_root)
+            if rel and rel != ".":
+                relative_parts = tuple(rel.split("/"))
 
         def collect(parts):
             nonlocal visited
@@ -229,25 +243,32 @@ class SftpSession:
                 if stat.S_ISDIR(entry.st_mode):
                     collect(path)
                 elif stat.S_ISREG(entry.st_mode):
-                    files.append((path, entry.st_size))
+                    if library_root:
+                        files.append((path, relative_parts + path, entry.st_size))
+                    else:
+                        files.append((path, entry.st_size))
 
         if pack:
             collect(())
         else:
             if name.lower().endswith((".torrent", ".nfo")):
                 raise SftpError("Choisissez le média, pas son torrent ni son NFO.")
-            files.append(((), self.client.lstat(root).st_size))
+            size = self.client.lstat(root).st_size
+            if library_root:
+                files.append(((), relative_parts, size))
+            else:
+                files.append(((), size))
         return root, files
 
-    def create_torrent(self, source: str, destination: str, announce: str, *, pack: bool, progress=None, cancel=None) -> str:
+    def create_torrent(self, source: str, destination: str, announce: str, *, pack: bool, progress=None, cancel=None, library_root: str | None = None) -> str:
         seed.check_cancel(cancel)
         url = urlsplit(announce)
         if url.scheme not in {"http", "https", "udp"} or not url.hostname or url.fragment:
             raise SftpError("Saisissez une URL d’annonce HTTP, HTTPS ou UDP sans fragment.")
         name = posixpath.basename(source)
         folder = self.directory(destination)
-        root, files = self.creation_files(source, pack=pack, cancel=cancel)
-        total = sum(size for _, size in files)
+        root, files = self.creation_files(source, pack=pack, cancel=cancel, library_root=library_root)
+        total = sum(item[2] if library_root else item[1] for item in files)
         if not total:
             raise SftpError("Aucune donnée à inclure dans le torrent.")
         length = 262144
@@ -259,9 +280,16 @@ class SftpSession:
         digest = hashlib.sha1()
         space = length
         done = 0
-        for parts, size in files:
+        torrent_files = []
+        for item in files:
             seed.check_cancel(cancel)
-            path = self.checked_path(root, parts) if pack else root
+            if library_root:
+                disk_parts, torrent_parts, size = item
+            else:
+                disk_parts, size = item
+                torrent_parts = disk_parts
+            torrent_files.append((torrent_parts, size))
+            path = self.checked_path(root, disk_parts) if pack else root
             before = self.client.lstat(path)
             if before.st_size != size:
                 raise SftpError("Les données ont changé pendant la préparation.")
@@ -286,12 +314,85 @@ class SftpSession:
                 raise SftpError("Les données ont changé pendant la lecture.")
         if space != length:
             pieces.extend(digest.digest())
-        info = {"name": name, "piece length": length, "pieces": bytes(pieces), "private": 1}
-        if pack:
-            info["files"] = [{"length": size, "path": list(parts)} for parts, size in files]
+        torrent_root_name = posixpath.basename(library_root) if library_root else name
+        info = {"name": torrent_root_name, "piece length": length, "pieces": bytes(pieces), "private": 1}
+        if pack or library_root:
+            info["files"] = [{"length": size, "path": list(torrent_parts)} for torrent_parts, size in torrent_files]
         else:
             info["length"] = total
         data = _bencode({"announce": announce, "info": info})
+        seed.check_cancel(cancel)
+        if library_root:
+            rel = posixpath.relpath(source, library_root)
+            digest_str = hashlib.sha256(rel.encode()).hexdigest()[:16]
+            out_name = f"{name[:50]}-{digest_str}"
+        else:
+            out_name = name
+        return self.save_created_torrent(folder, out_name, data)
+
+    def audiobook_subfolders(self, root: str, cancel=None) -> list[str]:
+        seed.check_cancel(cancel)
+        root = self.directory(root)
+        folders = []
+
+        def scan_dir(current: str):
+            seed.check_cancel(cancel)
+            entries = self.entries(current)
+            audio_found = False
+            subdirs = []
+            for entry in entries:
+                if entry.filename.startswith("."):
+                    continue
+                if stat.S_ISDIR(entry.st_mode):
+                    subdirs.append(posixpath.join(current, entry.filename))
+                elif stat.S_ISREG(entry.st_mode):
+                    ext = posixpath.splitext(entry.filename)[1].lower()
+                    if ext in {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}:
+                        audio_found = True
+            if current != root and audio_found:
+                folders.append(current)
+            else:
+                for sub in subdirs:
+                    scan_dir(sub)
+
+        scan_dir(root)
+        if not folders:
+            raise SftpError("Aucun sous-dossier de livre audio détecté sur la seedbox.")
+        return sorted(folders)
+
+    def series_subfolders(self, root: str, cancel=None) -> list[str]:
+        seed.check_cancel(cancel)
+        root = self.directory(root)
+        folders = []
+
+        def scan_dir(current: str):
+            seed.check_cancel(cancel)
+            entries = self.entries(current)
+            media_found = False
+            subdirs = []
+            for entry in entries:
+                if entry.filename.startswith("."):
+                    continue
+                if stat.S_ISDIR(entry.st_mode):
+                    subdirs.append(posixpath.join(current, entry.filename))
+                elif stat.S_ISREG(entry.st_mode):
+                    ext = posixpath.splitext(entry.filename)[1].lower()
+                    if ext in {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m4b", ".mp3"}:
+                        media_found = True
+            if current != root and media_found:
+                folders.append(current)
+            else:
+                for sub in subdirs:
+                    scan_dir(sub)
+
+        scan_dir(root)
+        if not folders:
+            for entry in self.entries(root):
+                if not entry.filename.startswith(".") and stat.S_ISDIR(entry.st_mode):
+                    folders.append(posixpath.join(root, entry.filename))
+        if not folders:
+            raise SftpError("Aucun sous-dossier de saison ou d'épisode détecté sur la seedbox.")
+        return sorted(folders)
         seed.check_cancel(cancel)
         return self.save_created_torrent(folder, name, data)
 

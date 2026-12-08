@@ -35,9 +35,10 @@ catégorie, attributs, description, NFO et captures.
 5. [Ce que le client envoie](#5-ce-que-le-client-envoie)
 6. [Sécurité et fiabilité](#6-sécurité-et-fiabilité)
 7. [Rapport et état de reprise](#7-rapport-et-état-de-reprise)
-8. [Depuis les sources](#8-depuis-les-sources)
-9. [Mises à jour](#9-mises-à-jour)
-10. [Publier une nouvelle version](#10-publier-une-nouvelle-version)
+8. [Modifications locales (branche merge/v2.1.11-local)](#8-modifications-locales-branche-mergev211-local-base-v2111)
+9. [Depuis les sources](#9-depuis-les-sources)
+10. [Mises à jour](#10-mises-à-jour)
+11. [Publier une nouvelle version](#11-publier-une-nouvelle-version)
 
 ---
 
@@ -328,10 +329,30 @@ fichier auquel il manque un attribut obligatoire est ignoré avec le message
 
 1. colonne `description` du CSV ;
 2. fichier texte voisin `MonFichier.txt` (s'il fait au moins 20 caractères) ;
-3. gabarit `description_template`.
+3. **fiche du .nfo embarqué** (voir « Fiches NFO » ci-dessous) ;
+4. gabarit `description_template`.
 
 Une description du CSV trop courte est **refusée**, pas remplacée en silence :
 le fichier est ignoré avec `description trop courte (CSV)`.
+
+### Fiches NFO (films, séries, livres audio, musique)
+
+Quand un **.nfo** décrit le pack, il devient la base de la description envoyée :
+`Titre`, `Année`, `Auteur(s)`, `Narrateur(s)`, `ASIN`, `Langue`, `Genres`,
+`Durée`, puis le résumé — sans le gabarit « Publication importée… ».
+Trois formes sont reconnues : XML Kodi (`<movie>`, `<episode>`, `<book>`…),
+rapport MediaInfo en texte, et NFO « scène » m4b (titre centré entre des `───`,
+champs `Auteur …… :`, `ASIN :`, `Commentaire :` pour le résumé).
+
+Le .nfo est cherché : à côté du `.torrent`, dans le pack (dossier des
+**Données** renseigné, ou dossier d'origine mémorisé à la création), y
+compris **sur la seedbox** (`sftp:`) où il est téléchargé à la demande.
+
+Le réseau (iTunes via l'ASIN du NFO, BnF, Open Library) ne complète que les
+champs vides (résumé, couverture) et n'est accepté que s'il a **le même ASIN**
+que le NFO — un homonyme (ex. « L'Odyssée » d'Homère) est rejeté.
+Dans la fenêtre, « Corriger » affiche la fiche trouvée (source, champs) avec un
+bouton **« Générer la description depuis la fiche »**.
 
 ### Fichiers joints
 
@@ -539,7 +560,49 @@ envoyé pour que l'équipe puisse le valider.
 
 ---
 
-## 8. Depuis les sources
+## 8. Modifications locales (branche `merge/v2.1.11-local`, base v2.1.11)
+
+Cette branche ajoute, par rapport à la v2.1.11 amont :
+
+### Fiches de présentation depuis le .nfo embarqué (nouveau module `veldra_meta.py`)
+
+- Le **.nfo du pack** devient la base de la description envoyée : `Titre`, `Année`, `Auteur(s)`, `Narrateur(s)`, `ASIN`, `Langue`, `Genres`, `Durée`, puis le résumé — sans le gabarit « Publication importée… » ni le bloc « ## Données techniques » (le rapport reste insérable à la main).
+- Trois formes reconnues : **XML Kodi** (`<movie>`, `<episode>`, `<book>`…), **rapport MediaInfo** en texte, et **NFO « scène » m4b** (titre centré entre des `───`, champs `Auteur …… :`, `Narrateur …… :`, `ASIN :`, `Commentaire :` pour le résumé, durée déduite des chapitres `[hh:mm]`).
+- Encodages gérés : UTF-8 (BOM ou non), **UTF-16** avec ou sans BOM (Notepad), cp437 en dernier recours.
+- **Recherche du .nfo** : à côté du `.torrent`, dans le pack, dans le **dossier des Données** (champ désormais visible sous le dossier des .torrent, local **ou** `sftp:`), et dans le **dossier d'origine mémorisé à la création** (`create_origins`, indexé par info_hash). Sur la seedbox, le .nfo est téléchargé à la demande (`remote_nfo_fetcher`) dans un temporaire local.
+- **Garde-fou anti-homonyme** : avec un ASIN dans le NFO, un résultat réseau (iTunes/BnF/Open Library) n'est accepté que s'il a **le même ASIN** (ou un titre normalisé compatible ≥ 50 % de mots communs pour BnF). Le résumé du NFO n'est jamais remplacé.
+- `metadata.json` (m4b-tool) est **supprimé** : redondant avec le .nfo.
+- Dans la fenêtre, « Corriger » affiche la fiche trouvée (source, champs, résumé) avec **« Générer la description depuis la fiche »**.
+
+### Seedbox (SFTP) dans la fenêtre bureau
+
+- Bouton **Seedbox…** à côté de « Choisir… » pour scanner un dossier de .torrent distant (`sftp:/…`).
+- **Watchdog 15 s** : si la session SFTP tombe (inactivité serveur), un bouton pulsant « Seedbox » apparaît dans la barre des tâches ; un clic reconnecte avec le mot de passe mémorisé + empreinte vérifiée.
+- Champ **Dossier des données** visible directement sous le dossier des .torrent (Choisir… / Seedbox…), mémorisé dans les préférences.
+
+### Création des .torrent
+
+- **Dossier par défaut** dans Paramètres → « Création des .torrent » (local ou `sftp:`), pré-rempli dans la fenêtre « Créer » avec mention « chemin par défaut des Paramètres », modifiable à chaque création (bouton Seedbox… aussi ajouté là).
+- À chaque création, le **dossier source est mémorisé** (`create_origins` dans `preferences.json`, par info_hash) pour retrouver le .nfo au scan.
+
+### Titre et catégorie automatiques
+
+- Le **titre publié = nommage scène** : nom du fichier principal du pack (vidéo ou audio) sans extension — ex. `A.F.Tognoni.Gamma.212.T01.Separation.2024.FRENCH.M4B.128kbps-HellTrucker`.
+- Catégorie auto : un pack à ≥ 90 % de fichiers audio (.m4b/.mp3/.flac/…) retombe en `livres-bd` ; `m4b`/`audiobook`/`audio` reconnus dans les règles de catégorie ; `m4b` ajouté aux attributs auto (Format/Type).
+
+### Performance
+
+- Analyse en **parallèle (4 workers)** avec ordre des lignes préservé.
+- **0 appel réseau** quand le .nfo a déjà un résumé ; sinon 1 seul appel (ASIN iTunes), la cascade BnF/Open Library n'étant tentée que si le champ visé reste vide.
+- Le .nfo est lu **une seule fois** par torrent (cache `nfo_text` sur l'item).
+
+### Build
+
+- `veldra_meta` ajouté aux `hiddenimports` de `packaging/veldra-upload.spec` (indispensable pour l'exe PyInstaller).
+
+---
+
+## 9. Depuis les sources
 
 Python 3.9 ou plus récent pour la ligne de commande et la fenêtre classique
 (Tkinter : inclus sous Windows ; sous Linux `sudo apt install python3-tk`).
@@ -559,7 +622,7 @@ Lanceurs de la fenêtre : `lancer-windows.bat`, `lancer-linux.sh`,
 
 ---
 
-## 9. Mises à jour
+## 10. Mises à jour
 
 Le logiciel se met à jour depuis les Releases GitHub de ce dépôt :
 
@@ -578,7 +641,7 @@ fichier est supprimé et rien n'est remplacé. L'ancien exécutable est gardé
 (`.old`) jusqu'au lancement suivant. Depuis les sources, le client indique
 seulement la nouvelle version à télécharger.
 
-## 10. Publier une nouvelle version
+## 11. Publier une nouvelle version
 
 1. Mettre à jour `__version__` dans `veldra_upload.py`.
 2. Créer et pousser le tag correspondant :

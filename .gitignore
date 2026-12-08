@@ -24,3 +24,9 @@ node_modules/
 
 # Runtime généré pour la construction Windows
 preparation/runtime/
+
+# Fichiers locaux non suivis (structure identique � l'upstream)
+version.txt
+test_sftp_import.py
+Capture_*.png
+titlebar_*.png
