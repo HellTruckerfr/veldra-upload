@@ -35,6 +35,10 @@ from typing import Any, Callable, Optional
 
 SEED_MODES = ("off", "fichiers", "rapide", "complet")
 SAMPLE_PIECES = 8
+# Mode « rapide » : on ne lit que l'en-tête de chaque pièce échantillonnée
+# (présence + lisibilité). Le hash complet n'est calculé qu'en « complet ».
+# En local c'est gratuit ; en SFTP ça divise le volume téléchargé par ~128.
+SAMPLE_HEAD_BYTES = 64 * 1024
 
 # États qBittorrent où le torrent est complet et proposé aux autres.
 QBT_SEEDING_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP", "checkingUP"}
@@ -196,7 +200,11 @@ def verify_local_data(meta: Any, data_dir: Path, mode: str, *, cancel=None) -> s
 
 def verify_pieces(meta: Any, files: list[tuple[Any, int]], mode: str,
                   opener: Callable = lambda path: path.open("rb"), *,
-                  read_range: Optional[Callable] = None, cancel=None) -> str:
+                  read_range: Optional[Callable] = None, cancel=None,
+                  head_only: bool = False) -> str:
+    """Vérifie les pièces. `head_only` (mode rapide distant) : ne lit que
+    SAMPLE_HEAD_BYTES en tête de chaque pièce échantillonnée et vérifie la
+    longueur lue — pas de hash (coûteux en transfert)."""
     indices = _piece_indices(meta.piece_count, mode)
     handles: dict = {}
     try:
@@ -204,10 +212,15 @@ def verify_pieces(meta: Any, files: list[tuple[Any, int]], mode: str,
             check_cancel(cancel)
             offset = index * meta.piece_length
             length = min(meta.piece_length, meta.size - offset)
-            data = _read_span(files, offset, length, handles, opener, read_range)
+            check_len = min(length, SAMPLE_HEAD_BYTES) if (head_only and mode == "rapide") else length
+            data = _read_span(files, offset, check_len, handles, opener, read_range)
             check_cancel(cancel)
             expected = meta.pieces[index * 20:(index + 1) * 20]
-            if len(data) != length or hashlib.sha1(data).digest() != expected:
+            if len(data) != check_len:
+                raise SeedError(
+                    f"données différentes du .torrent (pièce {index + 1}/{meta.piece_count} incorrecte)"
+                )
+            if not (head_only and mode == "rapide") and hashlib.sha1(data).digest() != expected:
                 raise SeedError(
                     f"données différentes du .torrent (pièce {index + 1}/{meta.piece_count} incorrecte)"
                 )

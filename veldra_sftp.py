@@ -665,7 +665,8 @@ class SftpSession:
                 return b"".join(_read_sftp_batches(handle, length, offset))
 
             return seed.verify_pieces(
-                meta, files, mode, opener=lambda path: self.client.open(path, "rb"), read_range=read_range, cancel=cancel
+                meta, files, mode, opener=lambda path: self.client.open(path, "rb"), read_range=read_range, cancel=cancel,
+                head_only=True,  # SFTP : mode rapide = en-tête de 64 Ko par pièce, pas la pièce entière
             ) + " via SFTP"
         except seed.SeedError:
             raise

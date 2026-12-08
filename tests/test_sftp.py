@@ -61,8 +61,10 @@ class SftpTests(unittest.TestCase):
             self.assertIn("8 pièces contrôlées", session.verify_data(meta, "/Series", "rapide"))
             with data.open("r+b") as handle:
                 handle.write(b"z")
+            # En « rapide » SFTP on ne lit que 64 Ko d'en-tête par pièce : la
+            # corruption est détectée en mode « complet » (hash de la pièce entière).
             with self.assertRaisesRegex(sftp.seed.SeedError, "pièce 1/"):
-                session.verify_data(meta, "/", "rapide")
+                session.verify_data(meta, "/", "complet")
             second = session.create_torrent("/Series", "/", url, pack=True)
             self.assertNotEqual(second, target)
             single = session.create_torrent("/Series/Saison 1/episode.mkv", "/", url, pack=False)
