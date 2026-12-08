@@ -275,10 +275,11 @@ class Seedbox:
 
     def verifier(self, folder: str, cancel) -> Callable[[Any, str], str]:
         session = self.require()
-
+        # Pas de self.lock ici : paramiko pipeliné (readv) est thread-safe en
+        # lecture, et tenir le lock sérialisait les 4 workers du scan (le seed
+        # devenait le goulot : 33 torrents x ~9 s = ~5 min).
         def verify(meta: Any, mode: str) -> str:
-            with self.lock:
-                return session.verify_data(meta, folder, mode, cancel=cancel)
+            return session.verify_data(meta, folder, mode, cancel=cancel)
         return verify
 
     def create_torrent(self, source: str, destination: str, announce: str, pack: bool,

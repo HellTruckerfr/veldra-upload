@@ -1604,7 +1604,7 @@ class Backend(QObject):
             # réordonnées par index AVANT d'être émises (pas de clignotement).
             from concurrent.futures import ThreadPoolExecutor
             results: dict[int, tuple] = {}
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=8) as pool:
                 futures = [pool.submit(analyze_one, path, i) for i, path in enumerate(files, start=1)]
                 for future in futures:
                     index, item, was_filtered = future.result()
