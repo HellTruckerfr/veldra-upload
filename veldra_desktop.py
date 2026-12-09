@@ -777,7 +777,8 @@ class Backend(QObject):
 
     def _busy(self) -> bool:
         if self.scanning or self.publishing or self.creating or self.tool_busy:
-            self.toast("Une opération est déjà en cours : attendez sa fin.", "warn")
+            self.toast(f"Une opération est déjà en cours (scanning={self.scanning}, publishing={self.publishing}, creating={self.creating}, tool={self.tool_busy!r}) : attendez sa fin.", "warn")
+            self.log(f"_busy() -> True (scanning={self.scanning} publishing={self.publishing} creating={self.creating} tool={self.tool_busy!r})", "warn")
             return True
         return False
 
@@ -1386,6 +1387,7 @@ class Backend(QObject):
         self.items.clear()
         self.order.clear()
         self.scanning = True
+        self.tool_busy = ""  # un scan ne doit pas hériter d'un flag outil resté posé
         self.emit("scan_started", folder=folder_text, data_dir=data_text, pack_kind=pack_kind or "")
         self.log(f"Analyse de {folder_text} …")
         self._refresh()

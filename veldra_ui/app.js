@@ -1995,6 +1995,9 @@ function onEvent(e) {
         S.pack_kind = ui.scanPack;
         setFolder(e.folder);
         S.data_dir = e.data_dir;
+        // Met à jour le champ visible « Dossier des données » (peut avoir suivi la création)
+        const dd = $("#desk-data");
+        if (dd) { dd.value = e.data_dir || ""; dd.dataset.auto = dd.value ? "0" : "1"; }
         ui.scanFolder = e.folder;
         $("#empty-message").textContent = "Analyse en cours…";
         $("#empty-create").hidden = true;
