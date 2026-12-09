@@ -1583,8 +1583,8 @@ class Backend(QObject):
                             return index, None, 1
                     except (ValueError, OSError):
                         pass
-                item = core.build_preview(self.config, torrent_path, relative, overrides, forced, self.catalog,
-                                          pack_kind=pack_kind, origin_path=origin_path)
+                item = timed("build_preview", core.build_preview, self.config, torrent_path, relative, overrides, forced, self.catalog,
+                             pack_kind=pack_kind, origin_path=origin_path)
                 manual = self.manual.get(item.meta.info_hash) if item.meta is not None else None
                 if manual:
                     merged = dict(overrides)
@@ -1600,10 +1600,10 @@ class Backend(QObject):
                     core.validate_preview_category(item, self.config, override, forced, self.catalog,
                                                    pack_kind=pack_kind)
                 core.apply_site_tmdb(item, self.config)
-                core.apply_meta(item, self.config)
+                timed("apply_meta", core.apply_meta, item, self.config)
                 current_seeding = seeding
                 if item.meta is not None:
-                    item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
+                    item.client_data_dir = timed("resolve_client_folder", outils.resolve_client_folder, item.meta, self._client_candidates(item), self.seedbox, cancel)
                     if item.client_data_dir:
                         if (item.category_slug in {"series", "films"} and item.meta.multi_file
                                 and item.category_error and "Résolution" in item.category_error and not manual):
@@ -1614,7 +1614,7 @@ class Backend(QObject):
                         remote = outils.remote_path(item.client_data_dir)
                         current_seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
                                                   remote_verify=self.seedbox.verifier(remote, cancel) if remote else None)
-                core.apply_seed_check(item, current_seeding)
+                timed("seed_check", core.apply_seed_check, item, current_seeding)
                 return index, item, 0
 
             # Analyse en parallèle (4 workers) : les appels réseau (TMDB, iTunes,
@@ -1622,7 +1622,21 @@ class Backend(QObject):
             # réordonnées par index AVANT d'être émises (pas de clignotement).
             from concurrent.futures import ThreadPoolExecutor
             results: dict[int, tuple] = {}
-            with ThreadPoolExecutor(max_workers=8) as pool:
+            # Worker count configurable pour les tests de perf (défaut 8).
+            import os as _os
+            max_workers = max(1, min(32, int(_os.environ.get("VELDRA_SCAN_WORKERS", "8"))))
+            self.queue.put(("info", f"Analyse en parallèle : {max_workers} worker(s)."))
+            phase_times: dict[str, float] = {}
+            import time as _time
+
+            def timed(phase: str, fn, *a, **k):
+                t0 = _time.monotonic()
+                try:
+                    return fn(*a, **k)
+                finally:
+                    phase_times[phase] = phase_times.get(phase, 0.0) + (_time.monotonic() - t0)
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [pool.submit(analyze_one, path, i) for i, path in enumerate(files, start=1)]
                 for future in futures:
                     try:
@@ -1631,6 +1645,7 @@ class Backend(QObject):
                         self.queue.put(("info", f"⚠ analyse ignorée : {exc.__class__.__name__} : {exc}"))
                         continue
                     results[index] = (item, was_filtered)
+            self.queue.put(("info", "Temps par phase : " + ", ".join(f"{k}={v:.1f}s" for k, v in sorted(phase_times.items()))))
             for index in sorted(results):
                 core.seed.check_cancel(cancel)
                 item, was_filtered = results[index]

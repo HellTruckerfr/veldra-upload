@@ -269,9 +269,17 @@ class Seedbox:
         }
 
     def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int, cancel) -> list[Path]:
+        import time as _time
         with self.lock:
             session = self.require()
-        return session.stage_torrents(folder, destination, recursive, limit, cancel=cancel)
+        t0 = _time.monotonic()
+        try:
+            return session.stage_torrents(folder, destination, recursive, limit, cancel=cancel)
+        finally:
+            # log de perf côté appelant via print si VELDRA_PERF=1
+            import os as _os
+            if _os.environ.get("VELDRA_PERF") == "1":
+                print(f"[perf] stage_torrents({folder}, recursive={recursive}) en {_time.monotonic() - t0:.1f}s", flush=True)
 
     def verifier(self, folder: str, cancel) -> Callable[[Any, str], str]:
         session = self.require()
