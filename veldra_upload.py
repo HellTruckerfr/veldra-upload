@@ -2228,10 +2228,33 @@ def build_preview(
         # (même logique que le .nfo : data_dir/origine, local ou seedbox).
         item.cover = find_cover_in_dir(meta.path.parent)
         if item.cover is None:
+            # Pack résolu comme pour le .nfo : exact d'abord, puis nom normalisé
+            # (nommage scène « A.B.C » vs dossier réel « A B - C »).
+            pack_dirs: list[Path] = []
             for base in ([data_dir] if data_dir else []) + list(origin_dirs):
-                pack_dir = (base / meta.root_name) if (meta.multi_file and meta.root_name) else base
-                item.cover = find_cover_in_dir(pack_dir)
-                if item.cover is not None:
+                pack_dirs.append((base / meta.root_name) if (meta.multi_file and meta.root_name) else base)
+                pack_dirs.append(base)  # data_dir peut être le dossier du pack lui-même
+            seen: set = set()
+            for pack_dir in pack_dirs:
+                if pack_dir in seen:
+                    continue
+                seen.add(pack_dir)
+                found = find_cover_in_dir(pack_dir)
+                if found is None and pack_dir.is_dir():
+                    # match normalisé sur les sous-dossiers (1 niveau)
+                    target = attrs.norm(meta.root_name)
+                    try:
+                        for sub in pack_dir.iterdir():
+                            if sub.is_dir() and not sub.is_symlink():
+                                n = attrs.norm(sub.name)
+                                if n and target and (n == target or n in target):
+                                    found = find_cover_in_dir(sub)
+                                    if found:
+                                        break
+                    except OSError:
+                        pass
+                if found is not None:
+                    item.cover = found
                     break
         if item.cover is not None and config.remote_cover_fetcher is not None and str(item.cover).startswith("sftp:/"):
             item.cover = config.remote_cover_fetcher(item.cover)

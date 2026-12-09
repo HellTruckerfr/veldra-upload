@@ -1930,6 +1930,9 @@ class Backend(QObject):
         core.apply_meta(new, self.config)  # la fiche NFO remplace le gabarit aussi après correction manuelle
         if item.seed_note and not new.error:
             new.seed_note = item.seed_note
+        # La cover choisie à la main (ou retirée) survit au rebuild de l'item.
+        if "cover" in getattr(item, "__dict__", {}) and item.cover is not None and str(item.cover) != str(new.cover):
+            new.cover = item.cover
         self.items[item_id] = new
         self.log(f"Corrigé : {item.path.name}" + (f" — {new.error}" if new.error else ""), "ok" if not new.error else "warn")
         self.emit("row_updated", row=self._row(item_id))
