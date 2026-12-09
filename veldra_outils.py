@@ -224,7 +224,9 @@ class Seedbox:
             import paramiko as _pk
             chan = transport.open_session(timeout=30)
             chan.settimeout(120)
-            client = _pk.SFTPClient.from_channel(chan)
+            # le canal doit demander le sous-système "sftp" AVANT SFTPClient(chan)
+            chan.invoke_subsystem("sftp")
+            client = _pk.SFTPClient(chan)
             client.get_channel().settimeout(120)
             session = sftp.SftpSession(transport, client)
             session.home = self.session.home
