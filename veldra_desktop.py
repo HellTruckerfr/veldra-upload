@@ -1607,7 +1607,11 @@ class Backend(QObject):
             with ThreadPoolExecutor(max_workers=8) as pool:
                 futures = [pool.submit(analyze_one, path, i) for i, path in enumerate(files, start=1)]
                 for future in futures:
-                    index, item, was_filtered = future.result()
+                    try:
+                        index, item, was_filtered = future.result()
+                    except Exception as exc:  # noqa: BLE001 - un torrent ne doit pas tuer tout le scan
+                        self.queue.put(("info", f"⚠ analyse ignorée : {exc.__class__.__name__} : {exc}"))
+                        continue
                     results[index] = (item, was_filtered)
             for index in sorted(results):
                 core.seed.check_cancel(cancel)
@@ -2467,8 +2471,11 @@ class Backend(QObject):
             self._refresh()
         elif kind == "scan_fatal":
             self.scanning = False
+            import traceback
             self.log(f"Erreur : {payload}", "error")
-            self.emit("alert", title="Erreur pendant l'analyse", message=str(payload))
+            self.log("Traceback :\n" + traceback.format_exc(), "error")
+            self.emit("alert", title="Erreur pendant l'analyse",
+                      message=f"{payload}\n\nDétail dans le Journal (onglet en bas à droite).")
             self._refresh()
         elif kind == "connected":
             self._on_connected(*payload)
