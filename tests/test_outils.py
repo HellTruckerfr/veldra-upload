@@ -47,7 +47,7 @@ class RemotePathTests(unittest.TestCase):
             def checked_path(self, root, parts, *, expected_size):
                 if (root, parts, expected_size) != ("/films", ("Film", "video.mkv"), 10):
                     raise FileNotFoundError()
-        box = SimpleNamespace(lock=threading.RLock(), require=lambda: Session())
+        box = SimpleNamespace(lock=threading.RLock(), require=lambda: Session(), acquire=lambda: Session())
         self.assertEqual(outils.resolve_client_folder(meta, outils.client_folder_candidates(meta, "sftp:/films/Film"), box), "sftp:/films")
 
     def test_client_folder_distinguishes_single_file_and_folder_torrent(self):

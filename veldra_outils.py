@@ -162,6 +162,10 @@ class Seedbox:
         self.profile: dict[str, Any] = {}
         self.password = ""
         self.lock = threading.RLock()
+        # Pool de sessions SFTP (un canal par worker) : le scan parallèle ne se
+        # bat plus sur un seul canal. Créé à la connexion, nettoyé à la fermeture.
+        self._pool: list = []
+        self._pool_lock = threading.Lock()
 
     @property
     def connected(self) -> bool:
@@ -192,6 +196,42 @@ class Seedbox:
                     pass
             self.session = None
             self.password = ""
+        with self._pool_lock:
+            for s in self._pool:
+                try:
+                    s.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._pool.clear()
+
+    def acquire(self) -> "sftp.SftpSession":
+        """Session SFTP dédiée (round-robin sur un pool de canaux du même transport).
+
+        Chaque worker du scan prend sa propre session : plus de contention sur
+        un seul canal, le parallélisme devient réel (avant: 8 workers = 8x pire).
+        """
+        with self.lock:
+            if not self.connected or self.session is None:
+                raise sftp.SftpError("Seedbox déconnectée : reconnectez-la depuis l'explorateur.")
+            transport = self.session.transport
+            profile = dict(self.profile)
+            password = self.password
+        with self._pool_lock:
+            for s in self._pool:
+                if s.transport.is_active():
+                    return s
+            # nouveau canal sur le même transport SSH
+            import paramiko as _pk
+            chan = transport.open_session(timeout=30)
+            chan.settimeout(120)
+            client = _pk.SFTPClient.from_channel(chan)
+            client.get_channel().settimeout(120)
+            session = sftp.SftpSession(transport, client)
+            session.home = self.session.home
+            session._entries_cache = {}
+            session._client_pack_cache = {}
+            self._pool.append(session)
+            return session
 
     def save_nfo(self, target: str, data: bytes) -> str:
         folder, name = posixpath.split(target)
@@ -270,8 +310,7 @@ class Seedbox:
 
     def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int, cancel) -> list[Path]:
         import time as _time
-        with self.lock:
-            session = self.require()
+        session = self.acquire()  # canal dédié (pool), pas le canal partagé
         t0 = _time.monotonic()
         try:
             return session.stage_torrents(folder, destination, recursive, limit, cancel=cancel)
@@ -282,12 +321,10 @@ class Seedbox:
                 print(f"[perf] stage_torrents({folder}, recursive={recursive}) en {_time.monotonic() - t0:.1f}s", flush=True)
 
     def verifier(self, folder: str, cancel) -> Callable[[Any, str], str]:
-        session = self.require()
-        # Pas de self.lock ici : paramiko pipeliné (readv) est thread-safe en
-        # lecture, et tenir le lock sérialisait les 4 workers du scan (le seed
-        # devenait le goulot : 33 torrents x ~9 s = ~5 min).
+        # Chaque appel de verify prend son propre canal (pool) : le scan parallèle
+        # ne se sérialise plus sur un seul canal SFTP.
         def verify(meta: Any, mode: str) -> str:
-            return session.verify_data(meta, folder, mode, cancel=cancel)
+            return self.acquire().verify_data(meta, folder, mode, cancel=cancel)
         return verify
 
     def create_torrent(self, source: str, destination: str, announce: str, pack: bool,
@@ -427,37 +464,36 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
             if remote is not None:
                 if seedbox is None:
                     continue
-                with seedbox.lock:
-                    session = seedbox.require()
-                    root = session.directory(remote)
-                    pack_prefix = (meta.root_name,)
-                    if meta.multi_file:
-                        client = getattr(session, "client", None)
-                        cache = getattr(session, "_client_pack_cache", None)
-                        if cache is None:
-                            cache = session._client_pack_cache = {}
-                        key = (root, _norm_name(meta.root_name))
-                        if key in cache:
-                            pack_prefix = cache[key]
-                        elif client is not None:
-                            try:
-                                client.lstat(posixpath.join(root, meta.root_name))
-                            except FileNotFoundError:
-                                finder = getattr(session, "_find_dir_by_norm", None)
-                                found = finder(root, meta.root_name, depth=3) if callable(finder) else ""
-                                if not found:
-                                    raise ValueError("pack introuvable (nom normalisé)")
-                                pack_prefix = tuple(found.split("/"))
-                                cache[key] = pack_prefix
-                        # sans client (mock), on laisse checked_path valider le chemin exact
-                    for index, (parts, size) in enumerate(meta.files):
-                        core.seed.check_cancel(cancel)
-                        if index not in getattr(meta, "padding_indexes", ()):
-                            session.checked_path(root, pack_prefix + tuple(parts) if meta.multi_file else pack_prefix, expected_size=size)
-                    # Le client veut le dossier contenant le pack :
-                    pack_dir = posixpath.join(root, *pack_prefix) if meta.multi_file else root
-                    parent_dir = posixpath.dirname(pack_dir) if meta.multi_file else root
-                    return PREFIX + parent_dir if remote is not None else parent_dir
+                session = seedbox.acquire()  # canal dédié par worker (pool)
+                root = session.directory(remote)
+                pack_prefix = (meta.root_name,)
+                if meta.multi_file:
+                    client = getattr(session, "client", None)
+                    cache = getattr(session, "_client_pack_cache", None)
+                    if cache is None:
+                        cache = session._client_pack_cache = {}
+                    key = (root, _norm_name(meta.root_name))
+                    if key in cache:
+                        pack_prefix = cache[key]
+                    elif client is not None:
+                        try:
+                            client.lstat(posixpath.join(root, meta.root_name))
+                        except FileNotFoundError:
+                            finder = getattr(session, "_find_dir_by_norm", None)
+                            found = finder(root, meta.root_name, depth=3) if callable(finder) else ""
+                            if not found:
+                                raise ValueError("pack introuvable (nom normalisé)")
+                            pack_prefix = tuple(found.split("/"))
+                            cache[key] = pack_prefix
+                    # sans client (mock), on laisse checked_path valider le chemin exact
+                for index, (parts, size) in enumerate(meta.files):
+                    core.seed.check_cancel(cancel)
+                    if index not in getattr(meta, "padding_indexes", ()):
+                        session.checked_path(root, pack_prefix + tuple(parts) if meta.multi_file else pack_prefix, expected_size=size)
+                # Le client veut le dossier contenant le pack :
+                pack_dir = posixpath.join(root, *pack_prefix) if meta.multi_file else root
+                parent_dir = posixpath.dirname(pack_dir) if meta.multi_file else root
+                return PREFIX + parent_dir if remote is not None else parent_dir
             else:
                 root = Path(candidate)
                 if not root.is_absolute():

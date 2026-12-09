@@ -1434,28 +1434,27 @@ class Backend(QObject):
         if self._data_dir_index is not None and getattr(self, "_data_dir_index_root", None) == root:
             return self._data_dir_index
         index: dict = {}
-        with self.seedbox.lock:
-            session = self.seedbox.require()
+        session = self.seedbox.acquire()  # canal dédié (pool), pas le lock partagé
 
-            def walk(folder: str, depth: int) -> None:
-                if depth > 2:
-                    return
-                try:
-                    entries = session.entries(folder)
-                except (OSError, ValueError, EOFError):
-                    return
-                for entry in entries:
-                    if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
-                        continue
-                    sub = posixpath.join(folder, entry.filename)
-                    n = core.attrs.norm(entry.filename)
-                    if n:
-                        index.setdefault(n, sub)
-                        index[n + "|" + entry.filename] = sub  # clé exacte aussi
-                    if depth < 2:
-                        walk(sub, depth + 1)
+        def walk(folder: str, depth: int) -> None:
+            if depth > 2:
+                return
+            try:
+                entries = session.entries(folder)
+            except (OSError, ValueError, EOFError):
+                return
+            for entry in entries:
+                if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
+                    continue
+                sub = posixpath.join(folder, entry.filename)
+                n = core.attrs.norm(entry.filename)
+                if n:
+                    index.setdefault(n, sub)
+                    index[n + "|" + entry.filename] = sub  # clé exacte aussi
+                if depth < 2:
+                    walk(sub, depth + 1)
 
-            walk(root, 0)
+        walk(root, 0)
         self._data_dir_index = index
         self._data_dir_index_root = root
         return index
@@ -1472,6 +1471,19 @@ class Backend(QObject):
             pack = posixpath.join(root, *relative_parent)
             bases.append(posixpath.join(pack, meta.root_name) if meta.multi_file else pack)
             bases.append(posixpath.join(root, meta.root_name) if meta.multi_file else root)
+            # data_dir mémorisé peut viser un AUTEUR (…/Audiobooks/Fédor Dostoïevski)
+            # alors que le pack est chez un autre : on ajoute le parent (…/Audiobooks)
+            # et le data_dir enregistré dans les prefs comme racines de recherche.
+            parent_root = posixpath.dirname(root.rstrip("/")) or "/"
+            if parent_root not in bases:
+                bases.append(parent_root)
+                if meta.multi_file:
+                    bases.append(posixpath.join(parent_root, meta.root_name))
+            pref_data = str(self.prefs.get("data_dir") or "")
+            pref_remote = outils.remote_path(pref_data)
+            if pref_remote and pref_remote != remote_data:
+                bases.append(posixpath.normpath(pref_remote))
+                bases.append(posixpath.dirname(posixpath.normpath(pref_remote).rstrip("/")) or "/")
         for origin in origin_dirs:
             text = str(origin)
             remote = outils.remote_path(text)
@@ -1496,7 +1508,13 @@ class Backend(QObject):
                 # Index de data_dir construit UNE SEULE FOIS (2 niveaux), puis
                 # lookup en mémoire : plus de re-scan SFTP par torrent.
                 try:
+                    # Indexe data_dir ET son parent (les packs sont souvent 1 niveau
+                    # plus bas, ex. …/Audiobooks/Auteur/Pack quand data_dir = …/Auteur).
                     index = self._index_remote_data_dir(root)
+                    parent = posixpath.dirname(root.rstrip("/")) or "/"
+                    if parent != root:
+                        for n, p in self._index_remote_data_dir(parent).items():
+                            index.setdefault(n, p)
                 except (OSError, ValueError, EOFError):
                     index = {}
                 # match exact d'abord, puis le plus long préfixe normalisé contenu
@@ -1536,9 +1554,8 @@ class Backend(QObject):
                 if not all(valid_segment(part, portable=True) for part in parts):
                     continue
                 try:
-                    with self.seedbox.lock:
-                        session = self.seedbox.require()
-                        data = session.read_bounded(base, parts, core.MAX_NFO_BYTES)
+                    session = self.seedbox.acquire()
+                    data = session.read_bounded(base, parts, core.MAX_NFO_BYTES)
                 except (OSError, EOFError, ValueError):
                     continue
                 target = Path(nfo_stage.name).joinpath(*parts)
