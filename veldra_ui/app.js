@@ -412,6 +412,7 @@ function scanOptions() {
         folder: S.folder, data_dir: S.data_dir, csv: S.csv, seed_mode: S.seed_mode, tmdb_mode: S.tmdb_mode,
         tmdb_key: S.tmdb_key_input || "", tmdb_remember: S.tmdb_remember, visibility: S.visibility,
         category: S.category || "", recursive: S.recursive, limit: S.limit, pack_kind: S.pack_kind || "",
+        scan_workers: Math.max(1, Math.min(32, Number(S.scan_workers) || 8)),
     };
 }
 
@@ -738,6 +739,9 @@ async function optionsModal() {
             <label class="field"><span class="field__label">Catégorie</span><select class="input" id="o-cat">${cats}</select></label>
             <label class="field"><span class="field__label">Nombre maximum de fichiers (0 = tous)</span><input class="input" id="o-limit" type="number" min="0" step="100" value="${Number(S.limit) || 0}"></label>
         </div>
+        <label class="field"><span class="field__label">Torrents analysés en parallèle (workers)</span>
+            <input class="input" id="o-workers" type="number" min="1" max="32" step="1" value="${Number(S.scan_workers) || 8}">
+            <span class="field__help">1 = un par un (témoin), 8 = défaut. Sert aux tests de perf ; à retirer ensuite.</span></label>
         <label class="field"><span class="field__label">Découpage des packs de séries</span><select class="input" id="o-pack">${Object.entries(S.pack_kinds || {}).map(([k, v]) => `<option value="${esc(k)}"${k === (S.pack_kind || "") ? " selected" : ""}>${esc(v)}</option>`).join("")}</select>
             <span class="field__help">Automatique : épisode, saison ou intégrale d'après le contenu du torrent, confirmé par TMDB quand c'est possible.</span></label>
         <label class="field"><span class="field__label">Fiches TMDB (affiche, résumé)</span><select class="input" id="o-tmdb">${tmdb}</select>
@@ -756,6 +760,7 @@ async function optionsModal() {
                 data_dir_manual: $("#o-data-manual").checked, seed_mode: $("#o-seed").value, visibility: $("#o-vis").value,
                 tmdb_mode: $("#o-tmdb").value, csv: $("#o-csv").value.trim(), recursive: $("#o-rec").checked,
                 limit: Math.max(0, parseInt($("#o-limit").value, 10) || 0), pack_kind: $("#o-pack").value,
+                scan_workers: Math.max(1, Math.min(32, parseInt($("#o-workers").value, 10) || 8)),
             };
             for (const [k, v] of Object.entries(values)) setPref(k, v);
             S.category = $("#o-cat").value;

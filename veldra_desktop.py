@@ -305,6 +305,7 @@ class Backend(QObject):
             "visibilities": VISIBILITY_LABELS,
             "recursive": p.get("recursive", True) is not False,
             "limit": int(p.get("limit") or 0),
+            "scan_workers": max(1, min(32, int(p.get("scan_workers") or 8))),
             "explorer_path": p.get("explorer_path") or p.get("folder") or str(Path.home()),
             "split": p.get("split") or 0.5,
             "places": [place.as_dict() for place in system.places()],
@@ -339,7 +340,7 @@ class Backend(QObject):
         allowed = {
             "fullscreen_on_start", "show_hidden", "folder", "data_dir", "data_dir_manual", "csv", "seed_mode", "tmdb_mode",
             "visibility", "recursive", "limit", "explorer_path", "split", "auto_connect", "check_updates",
-            "theme", "pack_kind", "create_output",
+            "theme", "pack_kind", "create_output", "scan_workers",
         }
         if key not in allowed:
             return
@@ -1622,9 +1623,11 @@ class Backend(QObject):
             # réordonnées par index AVANT d'être émises (pas de clignotement).
             from concurrent.futures import ThreadPoolExecutor
             results: dict[int, tuple] = {}
-            # Worker count configurable pour les tests de perf (défaut 8).
+            # Worker count configurable pour les tests de perf : réglage GUI
+            # « Workers d'analyse » prioritaire, sinon env VELDRA_SCAN_WORKERS, sinon 8.
             import os as _os
-            max_workers = max(1, min(32, int(_os.environ.get("VELDRA_SCAN_WORKERS", "8"))))
+            raw_workers = self.scan_options.get("scan_workers") or _os.environ.get("VELDRA_SCAN_WORKERS") or 8
+            max_workers = max(1, min(32, int(raw_workers)))
             self.queue.put(("info", f"Analyse en parallèle : {max_workers} worker(s)."))
             phase_times: dict[str, float] = {}
             import time as _time
