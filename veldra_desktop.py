@@ -1420,6 +1420,21 @@ class Backend(QObject):
             self.stage = None
 
     @Slot()
+    @Slot()
+    def forceResetBusy(self) -> None:  # noqa: N802
+        """Débloque tous les flags d'opération (scan/create/publish/outil).
+
+        Appelé par le JS si l'UI croit qu'une opération tourne encore (état
+        désynchronisé après création d'un nouveau lot, par ex.)."""
+        self.scanning = False
+        self.creating = False
+        self.publishing = False
+        self.tool_busy = ""
+        self.scan_cancel.clear()
+        self.create_cancel.clear()
+        self.log("État des opérations réinitialisé.", "ok")
+        self._refresh()
+
     def scanCancel(self) -> None:  # noqa: N802
         if self.scanning:
             self.scan_cancel.set()

@@ -426,6 +426,13 @@ function startScan(folder = S.folder, overrides = {}) {
         toast("Ce dossier est sur la seedbox : connectez-la d'abord.", "warn", [["Connecter", () => seedboxModal()]]);
         return;
     }
+    // Si l'UI croit qu'une opération tourne (état désyncrh après création), on
+    // force la réinitialisation côté backend AVANT d'envoyer le nouveau scan.
+    if (ui.status.scanning || ui.status.publishing || ui.status.tool || ui.status.creating) {
+        send("forceResetBusy");
+        ui.status.scanning = false; ui.status.publishing = false; ui.status.tool = ""; ui.status.creating = false;
+        toast("État réinitialisé, analyse relancée…", "info");
+    }
     send("startScan", JSON.stringify({ ...scanOptions(), ...overrides, folder, data_dir: dataFolder }));
     S.tmdb_key_input = "";
 }
