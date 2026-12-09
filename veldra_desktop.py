@@ -1386,8 +1386,12 @@ class Backend(QObject):
         self.save_prefs()
         self.items.clear()
         self.order.clear()
+        # Watchdog : un scan qui tourne depuis plus de 10 min sans émettre de
+        # progression est un scan fantôme (worker mort sans finally) : on le tue.
         self.scanning = True
+        self._scan_started_at = time.monotonic()
         self.tool_busy = ""  # un scan ne doit pas hériter d'un flag outil resté posé
+        self._last_scan_progress = time.monotonic()
         self.emit("scan_started", folder=folder_text, data_dir=data_text, pack_kind=pack_kind or "")
         self.log(f"Analyse de {folder_text} …")
         self._refresh()
@@ -2521,13 +2525,20 @@ class Backend(QObject):
             self.emit("rows", rows=rows)
 
     def _watch_seedbox(self) -> None:
-        """Détecte la chute de la session SFTP (inactivité) pour proposer la reconnexion."""
+        """Détecte la chute de la session SFTP (inactivité) pour proposer la reconnexion,
+        et tue les scans fantômes (bloqués > 10 min sans progression)."""
         connected = bool(self.seedbox.session and self.seedbox.session.transport.is_active())
         if connected and not self._seedbox_was_connected:
             self.emit("seedbox", state="connected", seedbox=self._seedbox_state(), automatic=False)
         elif not connected and self._seedbox_was_connected and self.prefs.get("seedbox"):
             self.emit("seedbox", state="disconnected", seedbox=self._seedbox_state())
         self._seedbox_was_connected = connected
+        # Scan fantôme : scanning=True depuis > 10 min sans aucun "progress".
+        if self.scanning and time.monotonic() - getattr(self, "_last_scan_progress", 0) > 600:
+            self.log("Scan bloqué depuis plus de 10 min sans progression : annulation forcée.", "warn")
+            self.scan_cancel.set()
+            self.scanning = False
+            self._refresh()
 
     def _handle(self, kind: str, payload: Any) -> None:
         if kind == "info":
@@ -2558,6 +2569,7 @@ class Backend(QObject):
             self.emit("row_updated", row=self._row(payload))
         elif kind == "progress":
             done, total = payload
+            self._last_scan_progress = time.monotonic()
             self.emit("scan_progress", done=done, total=total)
         elif kind == "scan_done":
             done, total, filtered = payload

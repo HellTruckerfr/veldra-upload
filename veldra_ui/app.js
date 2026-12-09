@@ -2085,8 +2085,11 @@ function onEvent(e) {
         btn.disabled = !e.can_publish;
         $("#publish-label").textContent = e.sendable ? `Publier ${e.sendable} torrent${e.sendable > 1 ? "s" : ""}` : "Publier";
         btn.title = !e.connected ? "Connectez-vous pour publier" : e.blocked ? e.blocked : "";
-        $("#scan").disabled = e.scanning || e.publishing;
-        $("#scan").textContent = e.scanning ? "Analyse…" : "Analyser";
+        // Le bouton reste CLIQUABLE même pendant une analyse : si l'état est
+        // resté bloqué (scan fantôme), le clic force le reset puis relance.
+        $("#scan").disabled = e.publishing;
+        $("#scan").textContent = e.scanning ? "Relancer l'analyse…" : "Analyser";
+        $("#scan").title = e.scanning ? "Une analyse semble bloquée : cliquez pour réinitialiser et relancer" : "";
         $("#stop-btn").hidden = !(e.publishing || e.scanning);
         $("#stop-btn").textContent = e.scanning ? "Arrêter l'analyse" : "Arrêter";
         $("#client-btn").disabled = Boolean(e.scanning || e.publishing || e.tool);
