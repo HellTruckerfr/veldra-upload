@@ -1824,12 +1824,24 @@ class Backend(QObject):
                         main_file=(core.attrs.main_media_file(core.seed._file_paths(item.meta, item.meta.path.parent)) or Path("")).name,
                     )[: core.DESCRIPTION_MAX_LENGTH],
                 }
+        cover_info = None
+        if item.cover is not None:
+            try:
+                cover_info = {
+                    "name": item.cover.name,
+                    "size": item.cover.stat().st_size,
+                    "path": str(item.cover),
+                    "remote": outils.is_remote(str(item.cover)),
+                }
+            except OSError:
+                cover_info = {"name": item.cover.name, "size": 0, "path": str(item.cover), "remote": outils.is_remote(str(item.cover))}
         return json.dumps({
             "id": item_id,
             "file": item.path.name,
             "title": item.title,
             "category_id": item.category_id,
-            "chosen": list(item.attribute_ids),
+            "cover": cover_info,
+            "chosen":list(item.attribute_ids),
             "description": item.description,
             "meta": meta_info,
             "categories": categories,
@@ -1863,6 +1875,13 @@ class Backend(QObject):
                 return f"Description trop courte : au moins {core.DESCRIPTION_MIN_LENGTH} caractères."
             override["description"] = description
         rule_text = str(payload.get("rule") or "").strip()
+        # Cover choisie à la main : prime sur la cover du pack, envoyée en 1ʳᵉ position.
+        cover = str(payload.get("cover") or "").strip()
+        if cover and Path(cover).is_file():
+            item.cover = Path(cover)
+            item.screenshots = [p for p in item.screenshots if p != item.cover]
+        elif cover == "":
+            item.cover = None
         self._apply_manual(item_id, override, rule_text, tokens)
         return ""
 

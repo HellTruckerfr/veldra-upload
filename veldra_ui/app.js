@@ -540,6 +540,16 @@ async function editRow(id) {
             <label class="field"><span class="field__label">Catégorie</span><select class="input" id="e-cat">${catOptions}</select></label>
             <div class="groups" id="e-groups"></div>
             <label class="field"><span class="field__label">Description (laissez-la telle quelle pour garder l'automatique)</span><textarea class="input" id="e-desc">${esc(data.description)}</textarea></label>
+            <div class="field cover-row">
+              <span class="field__label">Cover (première image envoyée, affichée sur la carte)</span>
+              <div class="cover-row__body">
+                ${data.cover ? `<span class="cover-thumb" id="e-cover-thumb"></span><span class="cover-name" id="e-cover-name">${esc(data.cover.name)} (${humanSize(data.cover.size)})</span>` : `<span class="muted" id="e-cover-name">Aucune cover trouvée</span>`}
+                <input type="hidden" id="e-cover" value="${esc(data.cover ? data.cover.path : "")}">
+                <button type="button" class="btn btn--ghost btn--sm" id="e-cover-pick">Choisir…</button>
+                ${data.cover && data.cover.remote ? `<button type="button" class="btn btn--ghost btn--sm" id="e-cover-remote"><svg><use href="#i-server"/></svg>Seedbox…</button>` : ""}
+                ${data.cover ? `<button type="button" class="btn btn--ghost btn--sm" id="e-cover-clear">Retirer</button>` : ""}
+              </div>
+            </div>
             ${data.meta ? `
             <details class="meta" id="e-meta" open>
               <summary>Fiche trouvée : <strong>${esc(data.meta.title || data.meta.source)}</strong> <span class="pill">${esc(data.meta.note || data.meta.source)}</span></summary>
@@ -569,6 +579,7 @@ async function editRow(id) {
                 const payload = {
                     title: $("#e-title").value, category: $("#e-cat").value, tokens,
                     description: $("#e-desc").value, rule: $("#e-rule").checked ? $("#e-rule-text").value : "",
+                    cover: $("#e-cover") ? $("#e-cover").value : "",
                 };
                 const error = await call("applyEdit", id, JSON.stringify(payload));
                 if (error) { const box = $("#e-error"); box.textContent = error; box.hidden = false; return false; }
@@ -601,6 +612,29 @@ async function editRow(id) {
             box.value = data.meta.description || "";
             box.dispatchEvent(new Event("input", { bubbles: true }));
             toast("Description générée depuis la fiche.", "ok");
+        });
+    }
+    // Cover : aperçu local via file:// si chemin local, boutons pour changer/retirer.
+    const coverInput = $("#e-cover", m);
+    const thumb = $("#e-cover-thumb", m);
+    const showThumb = (path) => {
+        if (!thumb || !path || isRemote(path)) { if (thumb) thumb.textContent = ""; return; }
+        thumb.innerHTML = `<img src="file:///${path.replace(/\\/g, "/")}" alt="cover" onerror="this.parentElement.textContent=''">`;
+    };
+    if (coverInput) {
+        showThumb(coverInput.value);
+        $("#e-cover-pick", m).addEventListener("click", async () => {
+            const c = await call("pickFile", "Choisir une cover", "Images (*.jpg *.jpeg *.png *.webp *.gif);;Tous les fichiers (*)");
+            if (c) { coverInput.value = c; $("#e-cover-name", m).textContent = c.split(/[\\/]/).pop(); showThumb(c); }
+        });
+        if ($("#e-cover-remote", m)) $("#e-cover-remote", m).addEventListener("click", async () => {
+            const c = await pickRemote("Seedbox : choisir une cover", isRemote(coverInput.value) ? coverInput.value : "", true);
+            if (c) { coverInput.value = c; $("#e-cover-name", m).textContent = c.slice(5).split("/").pop(); if (thumb) thumb.textContent = ""; }
+        });
+        if ($("#e-cover-clear", m)) $("#e-cover-clear", m).addEventListener("click", () => {
+            coverInput.value = "";
+            $("#e-cover-name", m).textContent = "Aucune cover envoyée";
+            if (thumb) thumb.textContent = "";
         });
     }
     renderGroups();
@@ -1861,6 +1895,10 @@ function modal({ title, body, actions = [["Fermer"]], wide = false }) {
     host.append(el);
     ui.modalDepth += 1;
     $("#scrim").hidden = false;
+    // Une seule frame de rendu pour poser la modale AVANT l'animation :
+    // sinon WebEngine peut peindre la modale à moitié (glitch visuel).
+    el.style.opacity = "0";
+    requestAnimationFrame(() => requestAnimationFrame(() => { el.style.opacity = ""; }));
     syncSite();
     $("[data-close]", el).onclick = () => closeModal(el);
     $$("[data-a]", el).forEach((b) => b.onclick = async () => {
@@ -1879,10 +1917,18 @@ function closeModal(el) {
         if (el._renamePhase === "applying") return;
         if (el._renamePhase !== "done") send("renameAbort");
     }
-    el.remove();
-    ui.modalDepth = Math.max(0, ui.modalDepth - 1);
-    if (!ui.modalDepth) $("#scrim").hidden = true;
-    syncSite();
+    // Fade-out court puis suppression (évite la modale qui disparaît en un éclair).
+    el.style.animation = "none";
+    el.style.transition = "opacity .12s ease-out";
+    el.style.opacity = "0";
+    const kill = () => {
+        el.remove();
+        ui.modalDepth = Math.max(0, ui.modalDepth - 1);
+        if (!ui.modalDepth) $("#scrim").hidden = true;
+        syncSite();
+    };
+    setTimeout(kill, 120);
+    el.addEventListener("transitionend", kill, { once: true });
 }
 
 function topModal() { const all = $$("#modal-host .modal"); return all[all.length - 1]; }

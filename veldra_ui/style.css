@@ -455,6 +455,10 @@ select.input option { background: var(--panel-solid); }
 .meta__body { display: grid; gap: 6px; margin-top: 10px; font-size: 13px; color: var(--muted); }
 .meta__body p { margin: 0; }
 .meta__overview { max-height: 140px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: 8px; background: rgb(var(--ink) / 6%); white-space: pre-wrap; font: 12.5px/1.5 var(--font); }
+.cover-row__body { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cover-thumb { width: 56px; height: 56px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line-soft); display: inline-flex; align-items: center; justify-content: center; background: rgb(var(--deep) / 45%); flex: 0 0 auto; }
+.cover-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cover-name { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
 .groups { display: grid; gap: 12px; padding: 14px; border-radius: var(--radius-m); background: rgb(var(--deep) / 45%); }
 .group__label { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
 .group__label i { color: var(--warn); font-style: normal; }

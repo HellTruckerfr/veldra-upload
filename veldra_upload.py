@@ -276,6 +276,8 @@ class Config:
     # .nfo du pack quand data_dir / l'origine est sur la seedbox (préfixe sftp:/).
     # Renseigné par l'interface bureau ; la ligne de commande reste 100 % locale.
     remote_nfo_fetcher: Optional[Any] = None
+    # Idem pour la cover distante (sftp:/…/cover.jpg) : téléchargée en temp local.
+    remote_cover_fetcher: Optional[Any] = None
 
 
 def validate_base_url(url: str) -> str:
@@ -995,6 +997,7 @@ def upload_torrent(
     extra: dict[str, Any],
     nfo_path: Optional[Path],
     screenshot_paths: list[Path],
+    cover_path: Optional[Path] = None,
 ) -> tuple[int, dict[str, Any]]:
     fields: list[tuple[str, str]] = [
         ("title", title),
@@ -1037,9 +1040,16 @@ def upload_torrent(
                 raise ValueError("Le rapport technique dépasse la taille maximale.")
             files.append(("nfo", "rapport-technique.nfo", data, "text/plain"))
 
-        for screenshot in screenshot_paths:
+        # La cover part en PREMIÈRE position de screenshots[] : c'est elle qui
+        # devient preview_filename côté site (ORDER BY position LIMIT 1).
+        ordered = list(screenshot_paths)
+        if cover_path is not None and is_safe_sidecar(cover_path, MAX_COVER_BYTES):
+            ordered = [cover_path] + [p for p in ordered if p != cover_path]
+        for screenshot in ordered:
             if not is_safe_sidecar(screenshot, MAX_SCREENSHOT_BYTES):
                 continue
+            if screenshot.stat().st_size > MAX_COVER_BYTES and screenshot != cover_path:
+                continue  # trop grosse pour l'API (8 Mio), on la saute
             guessed = mimetypes.guess_type(screenshot.name)[0] or "application/octet-stream"
             files.append(("screenshots[]", screenshot.name, read_regular_file(screenshot, MAX_SCREENSHOT_BYTES), guessed))
     except ValueError as exc:
@@ -1957,6 +1967,9 @@ def build_description(
 MAX_TEXT_SIDECAR_BYTES = 256 * 1024
 MAX_NFO_BYTES = 1024 * 1024
 MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+# Côté site (config/site.php): screens max_bytes = 8 Mio. On filtre à l'envoi.
+MAX_COVER_BYTES = 8 * 1024 * 1024
+COVER_NAMES = ("cover", "folder", "poster", "front")
 
 
 def read_regular_file(path: Path, maximum: int) -> bytes:
@@ -2025,6 +2038,21 @@ def find_screenshots(config: Config, meta: TorrentMeta) -> list[Path]:
     return candidates[: max(0, int(config.max_screenshots))]
 
 
+def find_cover_in_dir(directory: Path) -> Optional[Path]:
+    """cover.* / folder.* / poster.* / front.* dans un dossier (casse-insensible)."""
+    if not directory.is_dir() or directory.is_symlink():
+        return None
+    try:
+        for candidate in sorted(directory.iterdir()):
+            if candidate.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                continue
+            if candidate.stem.lower() in COVER_NAMES and is_safe_sidecar(candidate, MAX_COVER_BYTES):
+                return candidate
+    except OSError:
+        return None
+    return None
+
+
 AUDIO_EXTENSIONS = {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}
 
 
@@ -2087,6 +2115,7 @@ class PreviewItem:
     description: str = ""
     nfo: Optional[Path] = None
     screenshots: list[Path] = field(default_factory=list)
+    cover: Optional[Path] = None  # cover trouvée (pack ou choisie à la main) -> envoyée en 1ʳᵉ position de screenshots[]
     attribute_input: str = ""
     detected_video_codec: str = ""
     nfo_text: str = ""  # contenu du .nfo lu une seule fois (mis en cache par build_preview)
@@ -2195,6 +2224,17 @@ def build_preview(
             item.nfo = config.remote_nfo_fetcher(meta, relative_parent, origin_dirs)
         item.nfo_text = attrs.read_nfo_text(item.nfo) if item.nfo is not None else ""
         item.screenshots = find_screenshots(config, meta)
+        # Cover auto : d'abord à côté du .torrent, puis dans le pack résolu
+        # (même logique que le .nfo : data_dir/origine, local ou seedbox).
+        item.cover = find_cover_in_dir(meta.path.parent)
+        if item.cover is None:
+            for base in ([data_dir] if data_dir else []) + list(origin_dirs):
+                pack_dir = (base / meta.root_name) if (meta.multi_file and meta.root_name) else base
+                item.cover = find_cover_in_dir(pack_dir)
+                if item.cover is not None:
+                    break
+        if item.cover is not None and config.remote_cover_fetcher is not None and str(item.cover).startswith("sftp:/"):
+            item.cover = config.remote_cover_fetcher(item.cover)
     except OSError as exc:
         item.error = f"lecture impossible : {exc}"
         return item
@@ -3289,7 +3329,7 @@ def send_item(
     try:
         status, response = upload_torrent(
             config, meta, title, item.category_id, item.description, item.extra,
-            item.nfo, item.screenshots,
+            item.nfo, item.screenshots, cover_path=item.cover,
         )
     except TransportError as exc:
         if exc.ambiguous:
