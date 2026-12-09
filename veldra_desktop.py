@@ -1625,7 +1625,10 @@ class Backend(QObject):
         except core.seed.ScanCancelled:
             self.queue.put(("scan_cancelled", None))
         except Exception as exc:  # noqa: BLE001
-            self.queue.put(("scan_cancelled", None) if self.scan_cancel.is_set() else ("scan_fatal", str(exc)))
+            import traceback
+            tb = traceback.format_exc()
+            self.log(f"Erreur scan : {exc!r}\n{tb}", "error")
+            self.queue.put(("scan_cancelled", None) if self.scan_cancel.is_set() else ("scan_fatal", (f"{exc.__class__.__name__} : {exc}", tb)))
 
     def _client_candidates(self, item) -> list[str]:
         data_dir = str(self.scan_options.get("data_dir") or "")
@@ -2471,11 +2474,16 @@ class Backend(QObject):
             self._refresh()
         elif kind == "scan_fatal":
             self.scanning = False
-            import traceback
-            self.log(f"Erreur : {payload}", "error")
-            self.log("Traceback :\n" + traceback.format_exc(), "error")
+            # payload = (message, traceback_text) depuis le worker ; fallback si ancien format
+            if isinstance(payload, tuple) and len(payload) == 2:
+                message, tb = payload
+            else:
+                message, tb = str(payload), ""
+            self.log(f"Erreur : {message}", "error")
+            if tb:
+                self.log("Traceback :\n" + tb, "error")
             self.emit("alert", title="Erreur pendant l'analyse",
-                      message=f"{payload}\n\nDétail dans le Journal (onglet en bas à droite).")
+                      message=f"{message}\n\nDétail dans le Journal (onglet en bas à droite).")
             self._refresh()
         elif kind == "connected":
             self._on_connected(*payload)
