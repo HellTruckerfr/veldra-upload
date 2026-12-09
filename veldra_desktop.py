@@ -1422,7 +1422,42 @@ class Backend(QObject):
             self.scan_cancel.set()
             self.log("Arrêt de l'analyse demandé…", "warn")
 
-    _pack_dir_cache: dict = {}  # root_name (norm) -> chemin distant du pack, mis en cache entre les torrents du scan
+    _pack_dir_cache: dict = {}  # root_name (norm) -> chemin distant du pack
+    _data_dir_index: Optional[dict] = None  # nom normalisé -> chemin distant, construit UNE fois par data_dir
+
+    def _index_remote_data_dir(self, root: str) -> dict:
+        """Indexe root sur 2 niveaux (auteur/pack) en UNE passe SFTP.
+        Retourne {norm(nom dossier): chemin complet}."""
+        import posixpath
+        from veldra_sftp import valid_segment
+        if self._data_dir_index is not None and getattr(self, "_data_dir_index_root", None) == root:
+            return self._data_dir_index
+        index: dict = {}
+        with self.seedbox.lock:
+            session = self.seedbox.require()
+
+            def walk(folder: str, depth: int) -> None:
+                if depth > 2:
+                    return
+                try:
+                    entries = session.entries(folder)
+                except (OSError, ValueError, EOFError):
+                    return
+                for entry in entries:
+                    if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
+                        continue
+                    sub = posixpath.join(folder, entry.filename)
+                    n = core.attrs.norm(entry.filename)
+                    if n:
+                        index.setdefault(n, sub)
+                        index[n + "|" + entry.filename] = sub  # clé exacte aussi
+                    if depth < 2:
+                        walk(sub, depth + 1)
+
+            walk(root, 0)
+        self._data_dir_index = index
+        self._data_dir_index_root = root
+        return index
 
     def _fetch_remote_nfo(self, meta, relative_parent: tuple[str, ...], origin_dirs) -> Optional[Path]:
         """Télécharge le .nfo du pack depuis la seedbox (data_dir ou origine sftp:)."""
@@ -1453,47 +1488,30 @@ class Backend(QObject):
         if remote_data:
             root = posixpath.normpath(remote_data)
             target_norm = core.attrs.norm(meta.root_name)
-            # Cache par root_name normalisé : un même pack (série, tome suivant…)
-            # ne déclenche plus de re-scan SFTP de data_dir à chaque torrent.
             cached_pack = self._pack_dir_cache.get(target_norm)
             if cached_pack:
                 bases.insert(0, cached_pack)
             else:
+                # Index de data_dir construit UNE SEULE FOIS (2 niveaux), puis
+                # lookup en mémoire : plus de re-scan SFTP par torrent.
                 try:
-                    with self.seedbox.lock:
-                        session = self.seedbox.require()
-
-                        def scan_dir(folder: str, depth: int) -> str:
-                            if depth > 2:
-                                return ""
-                            try:
-                                entries = session.entries(folder)
-                            except (OSError, ValueError, EOFError):
-                                return ""
-                            for entry in entries:
-                                if not stat_mod.S_ISDIR(entry.st_mode) or not valid_segment(entry.filename):
-                                    continue
-                                sub = posixpath.join(folder, entry.filename)
-                                n = core.attrs.norm(entry.filename)
-                                if n and n in target_norm and len(n) >= len(target_norm) // 2:
-                                    # ce dossier EST le pack
-                                    if sub not in bases:
-                                        bases.append(sub)
-                                    return sub
-                            for entry in entries:
-                                if stat_mod.S_ISDIR(entry.st_mode) and valid_segment(entry.filename) and depth < 2:
-                                    found = scan_dir(posixpath.join(folder, entry.filename), depth + 1)
-                                    if found:
-                                        return found
-                            return ""
-
-                        found = scan_dir(root, 0)
-                        if found:
-                            self._pack_dir_cache[target_norm] = found
-                            if len(self._pack_dir_cache) > 256:
-                                self._pack_dir_cache.clear()
+                    index = self._index_remote_data_dir(root)
                 except (OSError, ValueError, EOFError):
-                    pass
+                    index = {}
+                # match exact d'abord, puis le plus long préfixe normalisé contenu
+                if target_norm in index:
+                    bases.insert(0, index[target_norm])
+                    self._pack_dir_cache[target_norm] = index[target_norm]
+                else:
+                    best, best_len = "", 0
+                    for n, path in index.items():
+                        if "|" in n:
+                            continue
+                        if n and n in target_norm and len(n) > best_len:
+                            best, best_len = path, len(n)
+                    if best and best_len >= max(4, len(target_norm) // 3):
+                        bases.insert(0, best)
+                        self._pack_dir_cache[target_norm] = best
         # Répertoire temporaire dédié (PAS self.stage : il contient les .torrent
         # stagés quand on scanne un dossier distant).
         nfo_stage = tempfile.TemporaryDirectory(prefix="veldra-nfo-")

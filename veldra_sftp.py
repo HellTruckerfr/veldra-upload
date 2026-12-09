@@ -598,7 +598,7 @@ class SftpSession:
         root = self.directory(folder)
         if not valid_segment(meta.root_name):
             raise SftpError("Le nom du contenu du torrent est invalide.")
-        prefix = (meta.root_name,)
+        prefix: tuple[str, ...] = (meta.root_name,)
         if meta.multi_file and posixpath.basename(root) == meta.root_name:
             try:
                 self.client.lstat(posixpath.join(root, meta.root_name))
