@@ -56,8 +56,14 @@ def connect(host: str, port: int, username: str, password: str, fingerprint: str
         transport = paramiko.Transport(sock)
         transport.banner_timeout = 15
         transport.auth_timeout = 15
-        transport.channel_timeout = 20
+        # channel_timeout s'applique à CHAQUE recv du canal : avec le scan en
+        # parallèle (8 workers sur la même session), 20 s déclenche des
+        # TimeoutError. 120 s laisse le pipelining respirer sans session morte.
+        transport.channel_timeout = 120
         transport.start_client(timeout=15)
+        # Keepalive : détecte une session morte côté serveur (inactivité) avant
+        # le prochain appel, au lieu d'un timeout aveugle.
+        transport.set_keepalive(30)
         observed = "SHA256:" + base64.b64encode(
             hashlib.sha256(transport.get_remote_server_key().asbytes()).digest()
         ).decode("ascii").rstrip("=")
