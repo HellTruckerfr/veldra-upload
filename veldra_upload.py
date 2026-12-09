@@ -278,6 +278,8 @@ class Config:
     remote_nfo_fetcher: Optional[Any] = None
     # Idem pour la cover distante (sftp:/…/cover.jpg) : téléchargée en temp local.
     remote_cover_fetcher: Optional[Any] = None
+    # Résout le chemin distant du pack (data_dir/origines, nom normalisé).
+    remote_pack_resolver: Optional[Any] = None
 
 
 def validate_base_url(url: str) -> str:
@@ -2227,13 +2229,26 @@ def build_preview(
         # Cover auto : d'abord à côté du .torrent, puis dans le pack résolu
         # (même logique que le .nfo : data_dir/origine, local ou seedbox).
         item.cover = find_cover_in_dir(meta.path.parent)
-        if item.cover is None:
-            # Pack résolu comme pour le .nfo : exact d'abord, puis nom normalisé
-            # (nommage scène « A.B.C » vs dossier réel « A B - C »).
+        if item.cover is None and config.remote_pack_resolver is not None:
+            # Pack sur la seedbox : résolu via l'index data_dir (comme le .nfo),
+            # puis cover cherchée dans ce pack distant (chemin sftp:).
+            pack_remote = config.remote_pack_resolver(meta)
+            if pack_remote:
+                import posixpath
+                for name in COVER_NAMES:
+                    for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                        candidate = "sftp:" + posixpath.join(pack_remote, name + ext)
+                        item.cover = Path(candidate)
+                        break
+                    if item.cover is not None:
+                        break
+        elif item.cover is None:
+            # Pack local : exact d'abord, puis nom normalisé (nommage scène vs
+            # dossier réel avec espaces).
             pack_dirs: list[Path] = []
             for base in ([data_dir] if data_dir else []) + list(origin_dirs):
                 pack_dirs.append((base / meta.root_name) if (meta.multi_file and meta.root_name) else base)
-                pack_dirs.append(base)  # data_dir peut être le dossier du pack lui-même
+                pack_dirs.append(base)
             seen: set = set()
             for pack_dir in pack_dirs:
                 if pack_dir in seen:
@@ -2241,7 +2256,6 @@ def build_preview(
                 seen.add(pack_dir)
                 found = find_cover_in_dir(pack_dir)
                 if found is None and pack_dir.is_dir():
-                    # match normalisé sur les sous-dossiers (1 niveau)
                     target = attrs.norm(meta.root_name)
                     try:
                         for sub in pack_dir.iterdir():
@@ -2257,7 +2271,7 @@ def build_preview(
                     item.cover = found
                     break
         if item.cover is not None and config.remote_cover_fetcher is not None and str(item.cover).startswith("sftp:/"):
-            item.cover = config.remote_cover_fetcher(item.cover)
+            item.cover = config.remote_cover_fetcher(str(item.cover))
     except OSError as exc:
         item.error = f"lecture impossible : {exc}"
         return item

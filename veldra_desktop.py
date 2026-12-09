@@ -1323,11 +1323,11 @@ class Backend(QObject):
         seeding.cancel = self.scan_cancel.is_set
         if remote_data:
             seeding.remote_verify = self.seedbox.verifier(remote_data, self.scan_cancel.is_set)
-        # .nfo du pack sur la seedbox : téléchargé à la demande pendant l'analyse.
-        self.config.remote_nfo_fetcher = (
-            self._fetch_remote_nfo if (remote_data or any(outils.is_remote(o) for o in self.config.create_origins.values() for o in o))
-            else None
-        )
+        # .nfo et cover du pack sur la seedbox : téléchargés à la demande pendant l'analyse.
+        remote_src = remote_data or any(outils.is_remote(o) for o in self.config.create_origins.values() for o in o)
+        self.config.remote_nfo_fetcher = self._fetch_remote_nfo if remote_src else None
+        self.config.remote_cover_fetcher = self._fetch_remote_cover if remote_src else None
+        self.config.remote_pack_resolver = self._resolve_remote_pack if remote_src else None
         mode = str(options.get("tmdb_mode") or DEFAULT_TMDB_MODE)
         self.config.tmdb_mode = mode if mode in core.tmdb.MODE_LABELS else DEFAULT_TMDB_MODE
         tmdb_client = None
@@ -1460,6 +1460,63 @@ class Backend(QObject):
         self._data_dir_index = index
         self._data_dir_index_root = root
         return index
+
+    def _resolve_remote_pack(self, meta) -> str:
+        """Chemin distant du pack résolu (cache + index data_dir + origines), ou "" ."""
+        import posixpath
+        target_norm = core.attrs.norm(meta.root_name)
+        cached = self._pack_dir_cache.get(target_norm)
+        if cached:
+            return cached
+        # Cherche via l'index de data_dir (et son parent) comme pour le NFO.
+        data_text = str(self.scan_options.get("data_dir") or "")
+        remote_data = outils.remote_path(data_text)
+        roots = [posixpath.normpath(remote_data)] if remote_data else []
+        if remote_data:
+            roots.append(posixpath.dirname(posixpath.normpath(remote_data).rstrip("/")) or "/")
+        pref_data = str(self.prefs.get("data_dir") or "")
+        pr = outils.remote_path(pref_data)
+        if pr and pr not in roots:
+            roots.append(posixpath.normpath(pr))
+            roots.append(posixpath.dirname(posixpath.normpath(pr).rstrip("/")) or "/")
+        for root in roots:
+            try:
+                index = self._index_remote_data_dir(root)
+            except (OSError, ValueError, EOFError):
+                continue
+            if target_norm in index:
+                self._pack_dir_cache[target_norm] = index[target_norm]
+                return index[target_norm]
+            best, best_len = "", 0
+            for n, path in index.items():
+                if "|" in n:
+                    continue
+                if n and n in target_norm and len(n) > best_len:
+                    best, best_len = path, len(n)
+            if best and best_len >= max(4, len(target_norm) // 3):
+                self._pack_dir_cache[target_norm] = best
+                return best
+        return ""
+
+    def _fetch_remote_cover(self, remote_path_str: str) -> Optional[Path]:
+        """Télécharge la cover distante (sftp:/…/cover.jpg) en temp local."""
+        import posixpath
+        from veldra_sftp import valid_segment
+        remote = outils.remote_path(remote_path_str)
+        if not remote:
+            return None
+        folder, name = posixpath.split(remote)
+        if not valid_segment(name):
+            return None
+        nfo_stage = tempfile.TemporaryDirectory(prefix="veldra-cover-")
+        self._nfo_stages.append(nfo_stage)
+        if len(self._nfo_stages) > 64:
+            self._nfo_stages.pop(0).cleanup()
+        session = self.seedbox.acquire()
+        data = session.read_bounded(folder, (name,), core.MAX_COVER_BYTES)
+        target = Path(nfo_stage.name) / name
+        target.write_bytes(data)
+        return target
 
     def _fetch_remote_nfo(self, meta, relative_parent: tuple[str, ...], origin_dirs) -> Optional[Path]:
         """Télécharge le .nfo du pack depuis la seedbox (data_dir ou origine sftp:)."""
