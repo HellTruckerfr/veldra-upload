@@ -305,7 +305,7 @@ class Backend(QObject):
             "visibilities": VISIBILITY_LABELS,
             "recursive": p.get("recursive", True) is not False,
             "limit": int(p.get("limit") or 0),
-            "scan_workers": max(1, min(32, int(p.get("scan_workers") or 8))),
+            "scan_workers": max(1, min(32, int(p.get("scan_workers") or 1))),  # défaut 1: le canal SFTP unique rend le multi-worker contre-productif
             "explorer_path": p.get("explorer_path") or p.get("folder") or str(Path.home()),
             "split": p.get("split") or 0.5,
             "places": [place.as_dict() for place in system.places()],
@@ -1547,15 +1547,21 @@ class Backend(QObject):
             for e in extra:
                 if e not in bases:
                     bases.append(e)
+        # Ordre des bases = priorité : pack résolu en cache/index d'abord, puis
+        # chemins exacts, puis racines larges. read_bounded a retries=2 : on ne
+        # réessaie PAS les bases suivantes si la 1re répond (avant: chaque base
+        # × chaque candidat = N×M requêtes SFTP en série).
+        session = None
         for base in bases:
             if not valid_segment(posixpath.basename(base)) and base != "/":
                 continue
+            if session is None:
+                session = self.seedbox.acquire()
             for parts in core.nfo_candidates(meta):
                 if not all(valid_segment(part, portable=True) for part in parts):
                     continue
                 try:
-                    session = self.seedbox.acquire()
-                    data = session.read_bounded(base, parts, core.MAX_NFO_BYTES)
+                    data = session.read_bounded(base, parts, core.MAX_NFO_BYTES, retries=1)
                 except (OSError, EOFError, ValueError):
                     continue
                 target = Path(nfo_stage.name).joinpath(*parts)
@@ -1643,7 +1649,7 @@ class Backend(QObject):
             # Worker count configurable pour les tests de perf : réglage GUI
             # « Workers d'analyse » prioritaire, sinon env VELDRA_SCAN_WORKERS, sinon 8.
             import os as _os
-            raw_workers = self.scan_options.get("scan_workers") or _os.environ.get("VELDRA_SCAN_WORKERS") or 8
+            raw_workers = self.scan_options.get("scan_workers") or _os.environ.get("VELDRA_SCAN_WORKERS") or 1
             max_workers = max(1, min(32, int(raw_workers)))
             self.queue.put(("info", f"Analyse en parallèle : {max_workers} worker(s)."))
             phase_times: dict[str, float] = {}
