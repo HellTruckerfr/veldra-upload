@@ -306,10 +306,11 @@ function wireDesk() {
     });
     const deskData = $("#desk-data");
     deskData.value = S.data_dir_manual ? S.data_dir : "";
+    deskData.dataset.auto = deskData.value ? "0" : "1";  // 1 = modifiable auto par la fenêtre Créer
     deskData.addEventListener("input", () => {
         const v = deskData.value.trim();
-        if (v) { S.data_dir = v; S.data_dir_manual = true; send("setPref", "data_dir", JSON.stringify(v)); send("setPref", "data_dir_manual", "true"); }
-        else if (S.data_dir_manual) { S.data_dir = ""; S.data_dir_manual = false; send("setPref", "data_dir", '""'); send("setPref", "data_dir_manual", "false"); }
+        if (v) { deskData.dataset.auto = "0"; S.data_dir = v; S.data_dir_manual = true; send("setPref", "data_dir", JSON.stringify(v)); send("setPref", "data_dir_manual", "true"); }
+        else if (S.data_dir_manual) { deskData.dataset.auto = "1"; S.data_dir = ""; S.data_dir_manual = false; send("setPref", "data_dir", '""'); send("setPref", "data_dir_manual", "false"); }
     });
     $("#desk-data-pick").addEventListener("click", async () => {
         const chosen = await call("pickFolder", "Dossier des données (médias, .nfo, metadata.json)", deskData.value || S.folder || "");
@@ -462,31 +463,30 @@ function rowHtml(row) {
 function renderRows() {
     const list = $("#rows");
     const rows = ui.order.map((id) => ui.rows.get(id)).filter((r) => ui.filter === "all" || rowBucket(r) === ui.filter);
-    list.innerHTML = rows.map(rowHtml).join("");
-    $("#empty").hidden = ui.order.length > 0;
-    updateCounts();
+    // Un seul rendu global par frame (évite le clignotement quand plusieurs
+    // événements arrivent dans le même tick).
+    if (renderRows._raf) cancelAnimationFrame(renderRows._raf);
+    renderRows._raf = requestAnimationFrame(() => {
+        renderRows._raf = 0;
+        const sel = ui.selected;
+        list.innerHTML = rows.map(rowHtml).join("");
+        if (sel != null) $$("#rows .r").forEach((li) => li.classList.toggle("is-sel", Number(li.dataset.id) === sel));
+        $("#empty").hidden = ui.order.length > 0;
+        updateCounts();
+    });
 }
 
 function appendRows(rows) {
-    const visible = [];
     for (const row of rows) {
         ui.rows.set(row.id, row);
         ui.order.push(row.id);
-        if (ui.filter === "all" || rowBucket(row) === ui.filter) visible.push(row);
     }
-    $("#rows").insertAdjacentHTML("beforeend", visible.map(rowHtml).join(""));
-    $("#empty").hidden = ui.order.length > 0;
-    updateCounts();
+    renderRows();
 }
 
 function updateRow(row) {
     ui.rows.set(row.id, row);
-    const li = $(`#rows .r[data-id="${row.id}"]`);
-    if (li) {
-        if (ui.filter !== "all" && rowBucket(row) !== ui.filter) li.remove();
-        else li.outerHTML = rowHtml(row);
-    }
-    updateCounts();
+    renderRows();  // rendu différé au prochain frame, avec la sélection préservée
     if (ui.selected === row.id && !$("#sheet").hidden) selectRow(row.id);
 }
 
@@ -881,13 +881,27 @@ function createModal({ source = "", each = false, output = "", integral = false 
         } finally { if (m.isConnected) button.disabled = false; }
     };
     m._go = go;
+    // Quand on choisit le contenu à partager, le dossier des données suit
+    // automatiquement (parent du pack choisi), sauf si l'utilisateur l'a modifié
+    // manuellement entre-temps.
+    const syncDataDirFromSource = () => {
+        const src = $("#c-src").value.trim();
+        if (!src) return;
+        const parent = parentOf(src);
+        const el = $("#desk-data");
+        if (el && (!el.value.trim() || el.dataset.auto === "1")) {
+            el.value = parent;
+            el.dataset.auto = "1";
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+    };
     $("#c-file", m).onclick = async () => {
         const c = ["local", "batch"].includes(method) ? await call("pickFile", "Fichier à partager", "") : await pickRemote("Seedbox : fichier à partager", $("#c-src").value, true);
-        if (c) $("#c-src").value = c;
+        if (c) { $("#c-src").value = c; syncDataDirFromSource(); }
     };
     $("#c-dir", m).onclick = async () => {
         const c = ["local", "batch"].includes(method) ? await call("pickFolder", "Dossier à partager", $("#c-src").value) : await pickRemote("Seedbox : dossier à partager", $("#c-src").value);
-        if (c) $("#c-src").value = c;
+        if (c) { $("#c-src").value = c; syncDataDirFromSource(); }
     };
     $("#c-out-pick", m).onclick = async () => {
         const c = ["local", "batch"].includes(method) ? await call("pickFolder", "Dossier des .torrent", $("#c-out").value) : await pickRemote("Seedbox : où enregistrer le .torrent", $("#c-out").value || parentOf($("#c-src").value || sb.home));

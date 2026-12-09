@@ -2518,7 +2518,7 @@ class Backend(QObject):
         elif kind == "remote_create_done":
             made, errors, output, parent, cancelled = payload
             self.creating = False
-            self.tool_busy = ""
+            self.tool_busy = ""  # idem : ne laisse jamais le flag bloqué après une création seedbox
             for name in made:
                 self.log(f"Créé sur la seedbox : {name}", "ok")
             for error in errors:
@@ -2602,6 +2602,7 @@ class Backend(QObject):
         elif kind == "create_done":
             made, errors, output, sources, library_root = payload
             self.creating = False
+            self.tool_busy = ""  # libère le bouton Créer même si un autre outil était en cours
             for created in made:
                 self.log(f"Créé : {created.path.name} ({core.human_size(created.size)}, {created.pieces} pièces)", "ok")
             for error in errors:
