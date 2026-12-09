@@ -91,7 +91,10 @@ def connect(host: str, port: int, username: str, password: str, fingerprint: str
             raise SftpError("Authentification supplémentaire requise par le serveur.")
         phase = "ouverture SFTP"
         client = paramiko.SFTPClient.from_transport(transport)
-        client.get_channel().settimeout(20)
+        # settimeout sur le CANAL (pas seulement transport.channel_timeout) :
+        # c'est lui que lit channel.recv. 120 s pour laisser respirer le
+        # pipelining quand le scan partage la session entre 8 workers.
+        client.get_channel().settimeout(120)
         phase = "lecture du dossier distant"
         session = SftpSession(transport, client)
         succeeded = True
@@ -445,15 +448,24 @@ class SftpSession:
             return target
         raise SftpError("Trop de fichiers portent déjà ce nom.")
 
-    def read_bounded(self, root: str, segments: tuple[str, ...], maximum: int) -> bytes:
+    def read_bounded(self, root: str, segments: tuple[str, ...], maximum: int, *, retries: int = 2) -> bytes:
         path = self.checked_path(root, segments)
         if self.client.lstat(path).st_size > maximum:
             raise SftpError("Un fichier joint dépasse la taille autorisée.")
-        with self.client.open(path, "rb") as handle:
-            data = handle.read(maximum + 1)
-        if len(data) > maximum:
-            raise SftpError("Un fichier joint dépasse la taille autorisée.")
-        return data
+        last_exc: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            try:
+                with self.client.open(path, "rb") as handle:
+                    data = handle.read(maximum + 1)
+                if len(data) > maximum:
+                    raise SftpError("Un fichier joint dépasse la taille autorisée.")
+                return data
+            except (TimeoutError, socket.timeout) as exc:
+                # Canal partagé entre workers : un recv peut expirer ponctuellement.
+                # On rouvre le fichier et on retente (idempotent, lecture seule).
+                last_exc = exc
+                continue
+        raise SftpError(f"lecture SFTP interrompue après {retries + 1} tentatives : {last_exc}") from last_exc
 
     def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int = 0, *, cancel=None) -> list[Path]:
         """Copie uniquement les métadonnées .torrent et leurs annexes associées."""
