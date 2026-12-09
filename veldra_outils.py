@@ -414,7 +414,12 @@ def _resolve_pack_dir_local(root: Path, meta) -> Optional[Path]:
 
 
 def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None) -> str:
-    """Vérifie la disposition et les tailles sans télécharger de données."""
+    """Vérifie la disposition et les tailles sans télécharger de données.
+
+    Retourne le dossier PARENT DU PACK (ce que le client BitTorrent veut comme
+    save path), pas la racine data_dir : pour un pack multi-fichiers dans
+    « data_dir/Auteur/Pack », on renvoie « data_dir/Auteur ».
+    """
     for candidate in candidates:
         core.seed.check_cancel(cancel)
         remote = remote_path(candidate)
@@ -428,7 +433,13 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
                     pack_prefix = (meta.root_name,)
                     if meta.multi_file:
                         client = getattr(session, "client", None)
-                        if client is not None:
+                        cache = getattr(session, "_client_pack_cache", None)
+                        if cache is None:
+                            cache = session._client_pack_cache = {}
+                        key = (root, _norm_name(meta.root_name))
+                        if key in cache:
+                            pack_prefix = cache[key]
+                        elif client is not None:
                             try:
                                 client.lstat(posixpath.join(root, meta.root_name))
                             except FileNotFoundError:
@@ -437,11 +448,16 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
                                 if not found:
                                     raise ValueError("pack introuvable (nom normalisé)")
                                 pack_prefix = tuple(found.split("/"))
+                                cache[key] = pack_prefix
                         # sans client (mock), on laisse checked_path valider le chemin exact
                     for index, (parts, size) in enumerate(meta.files):
                         core.seed.check_cancel(cancel)
                         if index not in getattr(meta, "padding_indexes", ()):
                             session.checked_path(root, pack_prefix + tuple(parts) if meta.multi_file else pack_prefix, expected_size=size)
+                    # Le client veut le dossier contenant le pack :
+                    pack_dir = posixpath.join(root, *pack_prefix) if meta.multi_file else root
+                    parent_dir = posixpath.dirname(pack_dir) if meta.multi_file else root
+                    return PREFIX + parent_dir if remote is not None else parent_dir
             else:
                 root = Path(candidate)
                 if not root.is_absolute():
@@ -456,7 +472,7 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
                     path = pack_dir.joinpath(*parts) if meta.multi_file else pack_dir / meta.root_name
                     if not path.is_file() or path.stat().st_size != size:
                         raise ValueError("données absentes ou incomplètes")
-            return candidate
+                return str(pack_dir.parent if meta.multi_file else root)
         except (OSError, ValueError, EOFError):
             continue
     return ""

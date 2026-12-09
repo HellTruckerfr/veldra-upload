@@ -208,22 +208,40 @@ def verify_pieces(meta: Any, files: list[tuple[Any, int]], mode: str,
     indices = _piece_indices(meta.piece_count, mode)
     handles: dict = {}
     try:
+        # Regroupe les lectures par FICHIER : toutes les pièces échantillonnées qui
+        # tombent dans le même fichier sont lues en UNE passe (_read_span couvre
+        # plusieurs fichiers d'un coup ; en SFTP read_range pipeline en un readv).
+        # -> ~8x moins de RTT qu'une lecture par pièce.
+        spans: list = []  # (index, offset, check_len)
         for index in indices:
             check_cancel(cancel)
             offset = index * meta.piece_length
             length = min(meta.piece_length, meta.size - offset)
             check_len = min(length, SAMPLE_HEAD_BYTES) if (head_only and mode == "rapide") else length
-            data = _read_span(files, offset, check_len, handles, opener, read_range)
+            spans.append((index, offset, check_len))
+        spans.sort(key=lambda s: s[1])
+        i = 0
+        while i < len(spans):
+            offset = spans[i][1]
+            end = offset + spans[i][2]
+            j = i + 1
+            # Fusionne seulement les plages VRAIMENT contiguës (pas de trou entre
+            # deux pièces) : sinon on lirait des octets qui ne sont pas dans la
+            # pièce et le hash serait faux.
+            while j < len(spans) and spans[j][1] == end:
+                end = max(end, spans[j][1] + spans[j][2])
+                j += 1
+            data = _read_span(files, offset, end - offset, handles, opener, read_range)
             check_cancel(cancel)
-            expected = meta.pieces[index * 20:(index + 1) * 20]
-            if len(data) != check_len:
-                raise SeedError(
-                    f"données différentes du .torrent (pièce {index + 1}/{meta.piece_count} incorrecte)"
-                )
-            if not (head_only and mode == "rapide") and hashlib.sha1(data).digest() != expected:
-                raise SeedError(
-                    f"données différentes du .torrent (pièce {index + 1}/{meta.piece_count} incorrecte)"
-                )
+            for k in range(i, j):
+                idx, off, clen = spans[k]
+                chunk = data[off - offset: off - offset + clen]
+                expected = meta.pieces[idx * 20:(idx + 1) * 20]
+                if len(chunk) != clen:
+                    raise SeedError(f"données différentes du .torrent (pièce {idx + 1}/{meta.piece_count} incorrecte)")
+                if not (head_only and mode == "rapide") and hashlib.sha1(chunk).digest() != expected:
+                    raise SeedError(f"données différentes du .torrent (pièce {idx + 1}/{meta.piece_count} incorrecte)")
+            i = j
     except OSError as exc:
         raise SeedError(f"lecture des données impossible : {exc}") from exc
     finally:
